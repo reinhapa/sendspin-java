@@ -26,6 +26,29 @@ automatically; if more than one is found, it lists them and prompts you to pick 
 ./gradlew run
 ```
 
+### Server-initiated connections
+
+The spec RECOMMENDS **server-initiated connections**: the client advertises itself via mDNS and
+Sendspin servers discover and connect to it, instead of the client dialing out. Pass `--listen`
+(optionally followed by a port, default `8928`) to switch to this mode:
+
+```
+./gradlew run --args="--listen"
+```
+
+In this mode the client advertises `_sendspin._tcp.local.` (TXT `path=/sendspin`,
+`name=sendspin-java`) via `net.reini.sendspin.client.discovery.MdnsAdvertiser` and accepts incoming
+WebSocket connections through a small hand-written RFC 6455 server
+(`net.reini.sendspin.client.transport.server`), since the JDK's `java.net.http` package only ships a
+WebSocket *client*. Upgrade requests carrying an `Origin` header are rejected, per the spec.
+
+Admission of multiple simultaneous incoming connections is simplified to "first connection wins":
+once one connection's handshake completes and its first `server/activate` is admitted, later
+incoming connections are rejected with `client/goodbye` reason `'concurrent_attempt'` until the
+admitted connection closes. The spec's full activities-based ranking/arbitration (playback vs.
+pairing, last-playback server, displacement) is not implemented; see
+[Scope and limitations](#scope-and-limitations).
+
 On first run the client generates and persists a Curve25519 identity under
 `~/.config/sendspin/identity.key`; its public key is the protocol's `client_id`.
 
@@ -64,9 +87,11 @@ large) specification to keep the implementation tractable:
   connection without a prior pairing step.
 - **Discovery**: the client can discover servers via mDNS browsing for `_sendspin-server._tcp.local.`
   (client-initiated connections), using a small dependency-free DNS-SD message parser
-  (`net.reini.sendspin.client.discovery.MdnsServerDiscovery`); server-initiated connections (the
-  client advertising `_sendspin._tcp.local.` and listening for incoming connections) are not
-  implemented.
+  (`net.reini.sendspin.client.discovery.MdnsServerDiscovery`). It can also advertise itself via mDNS
+  as `_sendspin._tcp.local.` and accept incoming server-initiated WebSocket connections (`--listen`,
+  see [Server-initiated connections](#server-initiated-connections)), but the full multi-server
+  admission/arbitration rules (activities-based ranking, last-playback server, displacement) are
+  simplified to "first connection wins, later ones rejected".
 - **Roles**: only `player@v1` is implemented (volume, mute, output delay, synchronized PCM playback).
   `source@v1`, `controller@v1`, `metadata@v1`, `artwork@v1`, `visualizer@v1`, `color@v1` and
   multichannel speaker groups are not implemented.
@@ -82,7 +107,8 @@ the exact message flow implemented.
 - `net.reini.sendspin.client.noise` — Noise Protocol Framework primitives (`KKpsk2`
   responder handshake, HKDF, AEAD cipher states, X25519 wrapper).
 - `net.reini.sendspin.client.discovery` — pure-Java mDNS/DNS-SD browser for
-  `_sendspin-server._tcp.local.` service discovery.
+  `_sendspin-server._tcp.local.` service discovery (client-initiated) and an mDNS advertiser for
+  `_sendspin._tcp.local.` (server-initiated).
 - `net.reini.sendspin.client.identity` — persistent client identity key pair.
 - `net.reini.sendspin.client.pairing` — pairing token encoding and `~/.config/sendspin/config.properties`
   persistence (pairing PSK, pairing records, fixed server URI).
@@ -92,3 +118,6 @@ the exact message flow implemented.
   tags, player state).
 - `net.reini.sendspin.client.transport` — the `SendspinClient` orchestrating the WebSocket
   connection, handshake and message dispatch.
+- `net.reini.sendspin.client.transport.server` — a minimal pure-Java RFC 6455 WebSocket *server*
+  (HTTP Upgrade handshake + frame reader/writer) used to accept incoming server-initiated
+  connections, since `java.net.http` only provides a WebSocket client.

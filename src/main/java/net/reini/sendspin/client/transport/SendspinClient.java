@@ -82,6 +82,8 @@ public final class SendspinClient implements AutoCloseable {
     private volatile String serverId;
     private volatile int pairingIndex;
     private volatile byte[] pendingLongTermPsk;
+    private volatile java.util.function.BooleanSupplier admissionGate;
+    private volatile boolean activateHandled;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -103,10 +105,37 @@ public final class SendspinClient implements AutoCloseable {
         HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         return httpClient.newWebSocketBuilder()
                 .buildAsync(uri, new Listener())
-                .thenAccept(ws -> {
-                    this.webSocket = ws;
-                    sendClientInit();
-                });
+                .thenAccept(this::begin);
+    }
+
+    /**
+     * Returns a fresh {@link WebSocket.Listener} implementing this client's protocol handling, for
+     * use by a server-initiated transport (an already-accepted incoming WebSocket) that drives the
+     * listener callbacks itself instead of going through {@link #connect()}.
+     */
+    public WebSocket.Listener newListener() {
+        return new Listener();
+    }
+
+    /**
+     * Installs a simplified admission gate for server-initiated connections, consulted once when
+     * the first {@code server/activate} is received: when it returns {@code false}, this client
+     * sends {@code client/goodbye} with reason {@code 'concurrent_attempt'} and closes, instead of
+     * the full activities-based ranking/arbitration described by the spec's "Multiple servers
+     * (server-initiated)" section (not implemented by this minimal client).
+     */
+    public void setAdmissionGate(java.util.function.BooleanSupplier admissionGate) {
+        this.admissionGate = admissionGate;
+    }
+
+    /**
+     * Attaches this client to an already-open {@link WebSocket} (typically one accepted by an
+     * incoming server-initiated connection) and starts the cleartext handshake by sending
+     * {@code client/init}, exactly as {@link #connect()} does for an outbound connection.
+     */
+    public void begin(WebSocket webSocket) {
+        this.webSocket = webSocket;
+        sendClientInit();
     }
 
     private void sendClientInit() {
@@ -288,6 +317,14 @@ public final class SendspinClient implements AutoCloseable {
     }
 
     private void handleServerActivate(Map<String, Object> payload) {
+        if (!activateHandled) {
+            activateHandled = true;
+            if (admissionGate != null && !admissionGate.getAsBoolean()) {
+                sendEncryptedJson("client/goodbye", Map.of("reason", "concurrent_attempt"));
+                close();
+                return;
+            }
+        }
         // `active_roles` negotiation beyond player@v1 is out of scope for this minimal client.
         @SuppressWarnings("unchecked")
         List<Object> activities = (List<Object>) payload.getOrDefault("activities", List.of());

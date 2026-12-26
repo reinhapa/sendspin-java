@@ -1,5 +1,6 @@
 package net.reini.sendspin.client;
 
+import net.reini.sendspin.client.discovery.MdnsAdvertiser;
 import net.reini.sendspin.client.discovery.MdnsServerDiscovery;
 import net.reini.sendspin.client.discovery.MdnsServerDiscovery.DiscoveredServer;
 import net.reini.sendspin.client.identity.ClientIdentity;
@@ -7,6 +8,7 @@ import net.reini.sendspin.client.noise.CipherSuite;
 import net.reini.sendspin.client.noise.X25519;
 import net.reini.sendspin.client.pairing.PairingStore;
 import net.reini.sendspin.client.transport.SendspinClient;
+import net.reini.sendspin.client.transport.server.SendspinConnectionServer;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -16,11 +18,12 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Command-line entry point for the Sendspin pure-Java player client.
  *
- * <p>Usage: {@code sendspin-client [ws://host:port/sendspin]}
+ * <p>Usage: {@code sendspin-client [ws://host:port/sendspin] | --listen [port]}
  *
  * <p>This client implements the {@code player@v1} role only: it establishes a Noise-encrypted
  * WebSocket connection to a Sendspin server, synchronizes its clock, and plays back synchronized PCM
@@ -36,10 +39,17 @@ import java.util.concurrent.CountDownLatch;
  * <p>If no server URI is given on the command line or configured as a fixed server, the client
  * browses mDNS for {@code _sendspin-server._tcp.local.} (the client-initiated discovery mode
  * defined by the spec) and connects to the first server found.
+ *
+ * <p>Passing {@code --listen [port]} instead switches to <b>server-initiated connections</b>
+ * (RECOMMENDED by the spec): the client advertises itself via mDNS as
+ * {@code _sendspin._tcp.local.} (port {@code 8928} by default) and accepts incoming WebSocket
+ * connections from Sendspin servers that discover it, rather than dialing out itself.
  */
 public final class SendspinClientApp {
 
     private static final Duration DISCOVERY_TIMEOUT = Duration.ofSeconds(5);
+    private static final int DEFAULT_LISTEN_PORT = 8928;
+    private static final String LISTEN_PATH = "/sendspin";
 
     private SendspinClientApp() {
     }
@@ -52,6 +62,12 @@ public final class SendspinClientApp {
         System.out.println("client_id: " + identity.clientId());
         System.out.println("pairing token (enter into a server to pair): "
                 + pairingStore.pairingToken(X25519.encodePublicKey(identity.keyPair().getPublic())));
+
+        if (args.length >= 1 && "--listen".equals(args[0])) {
+            int port = args.length >= 2 ? Integer.parseInt(args[1]) : DEFAULT_LISTEN_PORT;
+            runListening(identity, pairingStore, port);
+            return;
+        }
 
         URI uri;
         if (args.length >= 1) {
@@ -71,6 +87,50 @@ public final class SendspinClientApp {
 
         client.connect().join();
         System.out.println("Connected to " + uri + ", playing synchronized audio. Press Ctrl+C to exit.");
+        shutdownLatch.await();
+    }
+
+    /**
+     * Server-initiated mode: advertises this client via mDNS and accepts incoming WebSocket
+     * connections from Sendspin servers, instead of dialing out to one.
+     *
+     * <p>Admission is simplified to "first connection wins": once a connection's first
+     * {@code server/activate} is admitted, later incoming connections are rejected with
+     * {@code client/goodbye} reason {@code 'concurrent_attempt'} until the admitted connection
+     * closes. The spec's full activities-based ranking/arbitration (playback vs. pairing,
+     * last-playback server, displacement) is not implemented.
+     */
+    private static void runListening(ClientIdentity identity, PairingStore pairingStore, int port)
+            throws Exception {
+        AtomicReference<SendspinClient> admitted = new AtomicReference<>();
+        SendspinConnectionServer connectionServer = new SendspinConnectionServer(port, LISTEN_PATH, () -> {
+            SendspinClient client =
+                    new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore);
+            client.setAdmissionGate(() -> admitted.compareAndSet(null, client));
+            return client.newListener();
+        });
+        connectionServer.start();
+
+        MdnsAdvertiser advertiser = new MdnsAdvertiser("sendspin-java", port, LISTEN_PATH);
+        advertiser.start();
+
+        System.out.println("Listening for server-initiated connections on ws://<this-host>:" + port + LISTEN_PATH
+                + " (advertised via mDNS as " + MdnsAdvertiser.SERVICE_TYPE + "). Press Ctrl+C to exit.");
+
+        CountDownLatch shutdownLatch = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            advertiser.close();
+            try {
+                connectionServer.close();
+            } catch (IOException ignored) {
+                // nothing more to do
+            }
+            SendspinClient active = admitted.get();
+            if (active != null) {
+                active.close();
+            }
+            shutdownLatch.countDown();
+        }));
         shutdownLatch.await();
     }
 
