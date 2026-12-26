@@ -64,8 +64,8 @@ new long-term PSK) so subsequent connections authenticate with that server autom
 
 All pairing configuration - the pairing PSK, up to 5 pairing records, and an optional fixed server
 URI that bypasses mDNS discovery - is stored in `~/.config/sendspin/config.properties`. To configure a
-fixed server instead of relying on discovery or a command-line argument, set `server.uri` in that
-file, e.g. `server.uri=ws://my-server.local:8927/sendspin`.
+fixed server instead of relying on discovery or a command-line argument, set `server_uri` in that
+file, e.g. `server_uri=ws://my-server.local:8927/sendspin`.
 
 The client also implements both **code-based** pairing methods, which authenticate over an
 unpaired (Sentinel-keyed) connection using **CPACE-X25519-SHA512** (a from-scratch, pure-Java PAKE

@@ -23,7 +23,7 @@ import net.reini.sendspin.client.noise.Psk;
  * <ul>
  *   <li>{@code pairing_psk} - the client's long-lived, per-device pairing PSK (generated once from
  *       a CSPRNG on first use), distributed to operators as a {@link PairingToken}
- *   <li>{@code server.uri} - an optional fixed server URI that bypasses mDNS discovery
+ *   <li>{@code server_uri} - an optional fixed server URI that bypasses mDNS discovery
  *   <li>{@code pairing.<n>.server_id}/{@code pairing.<n>.psk} - up to {@link #MAX_RECORDS} persisted
  *       pairing records (long-term PSK per paired {@code server_id}), ordered least-recently-used
  *       first so the oldest is evicted first when a new pairing is established at capacity
@@ -82,7 +82,7 @@ public final class PairingStore {
                 records.add(new Record(serverId, B64D.decode(psk)));
             }
         }
-        String serverUri = properties.getProperty("server.uri");
+        String serverUri = properties.getProperty("server_uri");
         String staticPairingCode = properties.getProperty("static_pairing_code");
         if (staticPairingCode == null) {
             staticPairingCode = String.format("%08d", new SecureRandom().nextInt(100_000_000));
@@ -159,7 +159,7 @@ public final class PairingStore {
         properties.setProperty("pairing_psk", B64.encodeToString(pairingPsk));
         properties.setProperty("static_pairing_code", staticPairingCode);
         if (serverUri != null && !serverUri.isBlank()) {
-            properties.setProperty("server.uri", serverUri);
+            properties.setProperty("server_uri", serverUri);
         }
         for (int i = 0; i < records.size(); i++) {
             Record record = records.get(i);
