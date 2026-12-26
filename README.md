@@ -109,8 +109,9 @@ This is a complete implementation of the connection handshake, clock synchroniza
 `player@v1` role's control/audio messages, but it intentionally narrows a few areas of the (very
 large) specification to keep the implementation tractable:
 
-- **Codec**: only `pcm` (16-bit, the format every Sendspin server MUST support) is advertised and
-  decoded. `flac`/`opus` decoding is not implemented.
+- **Codec**: `pcm`, `flac` and `opus` are all advertised and decoded, using the pure-Java jFLAC
+  (`org.jflac:jflac-codec`) and Concentus (`io.github.jaredmdobson:concentus`) libraries for FLAC
+  and Opus decoding, so no native codec libraries are required.
 - **Pairing**: all three pairing methods - **pairing PSK**, **static pairing code**, and **dynamic
   pairing code** - are implemented (see [Pairing](#pairing)). Absent a pairing record for a server,
   the client falls back to the well-known **Sentinel PSK** and advertises

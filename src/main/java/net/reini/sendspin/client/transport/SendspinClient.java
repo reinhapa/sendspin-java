@@ -1,6 +1,8 @@
 package net.reini.sendspin.client.transport;
 
 import net.reini.sendspin.client.audio.AudioPlayer;
+import net.reini.sendspin.client.audio.codec.FlacChunkDecoder;
+import net.reini.sendspin.client.audio.codec.OpusChunkDecoder;
 import net.reini.sendspin.client.identity.ClientIdentity;
 import net.reini.sendspin.client.json.Json;
 import net.reini.sendspin.client.noise.CipherSuite;
@@ -57,8 +59,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code client/pair-init}/{@code client/pair-finalize}, and the delivered long-term PSK is persisted
  * on {@code server/pair-finalize} for use (category {@code 'lt'}) in future handshakes.
  *
- * <p>Known limitations: only the {@code pcm} codec is advertised/decoded (the only codec every server
- * MUST support at 16-bit); visualizer/controller/source roles, and the in-band re-handshake that
+ * <p>Advertises and decodes the {@code pcm}, {@code flac} and {@code opus} codecs (the two former
+ * every server MUST support, the latter is optional), using the pure-Java jFLAC and Concentus
+ * libraries for FLAC and Opus decoding respectively, so no native codec libraries are required.
+ *
+ * <p>Known limitations: visualizer/controller/source roles, and the in-band re-handshake that
  * promotes a pairing-PSK or code-based pairing connection to the new long-term PSK without
  * reconnecting, are not implemented. The {@code metadata@v1} and {@code artwork@v1} roles are
  * implemented (current/scheduled {@code server/state} metadata handling and the artwork
@@ -107,6 +112,9 @@ public final class SendspinClient implements AutoCloseable {
     private volatile PendingPairing pendingPairing;
     private volatile CodeAttempt codeAttempt;
     private volatile ScheduledFuture<?> pendingMetadataTask;
+    private volatile String playerCodec = "pcm";
+    private volatile FlacChunkDecoder flacDecoder;
+    private volatile OpusChunkDecoder opusDecoder;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -368,12 +376,22 @@ public final class SendspinClient implements AutoCloseable {
         payload.put("name", clientName);
         payload.put("supported_roles", List.of("player@v1", "metadata@v1", "artwork@v1"));
         Map<String, Object> support = new LinkedHashMap<>();
-        Map<String, Object> format = new LinkedHashMap<>();
-        format.put("codec", "pcm");
-        format.put("channels", 2);
-        format.put("sample_rate", 48000);
-        format.put("bit_depth", 16);
-        support.put("supported_formats", List.of(format));
+        Map<String, Object> pcmFormat = new LinkedHashMap<>();
+        pcmFormat.put("codec", "pcm");
+        pcmFormat.put("channels", 2);
+        pcmFormat.put("sample_rate", 48000);
+        pcmFormat.put("bit_depth", 16);
+        Map<String, Object> flacFormat = new LinkedHashMap<>();
+        flacFormat.put("codec", "flac");
+        flacFormat.put("channels", 2);
+        flacFormat.put("sample_rate", 48000);
+        flacFormat.put("bit_depth", 16);
+        Map<String, Object> opusFormat = new LinkedHashMap<>();
+        opusFormat.put("codec", "opus");
+        opusFormat.put("channels", 2);
+        opusFormat.put("sample_rate", 48000);
+        opusFormat.put("bit_depth", 16);
+        support.put("supported_formats", List.of(pcmFormat, flacFormat, opusFormat));
         support.put("buffer_capacity", 1_048_576);
         payload.put("player@v1_support", support);
         Map<String, Object> pairMethods = new LinkedHashMap<>();
@@ -640,7 +658,23 @@ public final class SendspinClient implements AutoCloseable {
             int sampleRate = ((Number) player.get("sample_rate")).intValue();
             int channels = ((Number) player.get("channels")).intValue();
             int bitDepth = ((Number) player.get("bit_depth")).intValue();
-            audioPlayer.setFormat(sampleRate, channels, bitDepth);
+            String codec = String.valueOf(player.getOrDefault("codec", "pcm"));
+            playerCodec = codec;
+            flacDecoder = null;
+            opusDecoder = null;
+            try {
+                switch (codec) {
+                    case "flac" -> {
+                        byte[] codecHeader = Base64.getDecoder().decode(String.valueOf(player.get("codec_header")));
+                        flacDecoder = new FlacChunkDecoder(codecHeader);
+                    }
+                    case "opus" -> opusDecoder = new OpusChunkDecoder(sampleRate, channels);
+                    default -> { /* 'pcm' needs no decoder */ }
+                }
+            } catch (Exception e) {
+                System.err.println("failed to set up '" + codec + "' decoder: " + e.getMessage());
+            }
+            audioPlayer.setFormat(sampleRate, channels, bitDepth == 0 ? 16 : bitDepth);
         }
         @SuppressWarnings("unchecked")
         Map<String, Object> artwork = (Map<String, Object>) payload.get("artwork");
@@ -681,8 +715,15 @@ public final class SendspinClient implements AutoCloseable {
         ByteBuffer buffer = ByteBuffer.wrap(message, 1, 12).order(ByteOrder.BIG_ENDIAN);
         long serverTimestampUs = buffer.getLong();
         // send_ahead (next 4 bytes) only measures arrival delay; it does not affect scheduling.
-        byte[] pcm = new byte[message.length - 13];
-        System.arraycopy(message, 13, pcm, 0, pcm.length);
+        byte[] encoded = new byte[message.length - 13];
+        System.arraycopy(message, 13, encoded, 0, encoded.length);
+        byte[] pcm;
+        try {
+            pcm = decodePlayerAudio(encoded);
+        } catch (Exception e) {
+            System.err.println("failed to decode '" + playerCodec + "' audio chunk: " + e.getMessage());
+            return;
+        }
 
         long clientTimeUs = timeFilter.computeClientTime(serverTimestampUs)
                 - (long) playerState.outputDelayMs() * 1000;
@@ -690,6 +731,20 @@ public final class SendspinClient implements AutoCloseable {
         long deltaUs = clientTimeUs - nowClientUs;
         long playAtNanoTime = System.nanoTime() + deltaUs * 1000;
         audioPlayer.enqueue(playAtNanoTime, pcm);
+    }
+
+    private byte[] decodePlayerAudio(byte[] encoded) throws Exception {
+        return switch (playerCodec) {
+            case "flac" -> {
+                FlacChunkDecoder decoder = flacDecoder;
+                yield decoder == null ? encoded : decoder.decode(encoded);
+            }
+            case "opus" -> {
+                OpusChunkDecoder decoder = opusDecoder;
+                yield decoder == null ? encoded : decoder.decode(encoded);
+            }
+            default -> encoded;
+        };
     }
 
     private void handleServerState(Map<String, Object> payload) {
