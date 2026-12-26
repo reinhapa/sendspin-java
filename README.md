@@ -27,7 +27,7 @@ automatically; if more than one is found, it lists them and prompts you to pick 
 ```
 
 On first run the client generates and persists a Curve25519 identity under
-`~/.sendspin/identity.key`; its public key is the protocol's `client_id`.
+`~/.config/sendspin/identity.key`; its public key is the protocol's `client_id`.
 
 ## Pairing
 
@@ -40,7 +40,7 @@ with `server/pair-finalize`, the client persists a pairing record (the server's 
 new long-term PSK) so subsequent connections authenticate with that server automatically.
 
 All pairing configuration - the pairing PSK, up to 5 pairing records, and an optional fixed server
-URI that bypasses mDNS discovery - is stored in `~/.sendspin/config.properties`. To configure a
+URI that bypasses mDNS discovery - is stored in `~/.config/sendspin/config.properties`. To configure a
 fixed server instead of relying on discovery or a command-line argument, set `server.uri` in that
 file, e.g. `server.uri=ws://my-server.local:8927/sendspin`.
 
@@ -84,7 +84,7 @@ the exact message flow implemented.
 - `net.reini.sendspin.client.discovery` — pure-Java mDNS/DNS-SD browser for
   `_sendspin-server._tcp.local.` service discovery.
 - `net.reini.sendspin.client.identity` — persistent client identity key pair.
-- `net.reini.sendspin.client.pairing` — pairing token encoding and `~/.sendspin/config.properties`
+- `net.reini.sendspin.client.pairing` — pairing token encoding and `~/.config/sendspin/config.properties`
   persistence (pairing PSK, pairing records, fixed server URI).
 - `net.reini.sendspin.client.time` — the 2D Kalman clock-synchronization filter.
 - `net.reini.sendspin.client.audio` — scheduled PCM playback via `javax.sound.sampled`.

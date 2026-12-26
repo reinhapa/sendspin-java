@@ -31,7 +31,7 @@ import java.util.concurrent.CountDownLatch;
  *
  * <p>Configuration needed for pairing (the client's pairing PSK) and pairing records (long-term
  * PSKs persisted per paired server), as well as an optional fixed server URI, are stored in
- * {@code ~/.sendspin/config.properties}.
+ * {@code ~/.config/sendspin/config.properties}.
  *
  * <p>If no server URI is given on the command line or configured as a fixed server, the client
  * browses mDNS for {@code _sendspin-server._tcp.local.} (the client-initiated discovery mode
@@ -45,8 +45,8 @@ public final class SendspinClientApp {
     }
 
     public static void main(String[] args) throws Exception {
-        Path identityFile = Path.of(System.getProperty("user.home"), ".sendspin", "identity.key");
-        Path configFile = Path.of(System.getProperty("user.home"), ".sendspin", "config.properties");
+        Path identityFile = Path.of(System.getProperty("user.home"), ".config", "sendspin", "identity.key");
+        Path configFile = Path.of(System.getProperty("user.home"), ".config", "sendspin", "config.properties");
         ClientIdentity identity = ClientIdentity.loadOrCreate(identityFile);
         PairingStore pairingStore = PairingStore.loadOrCreate(configFile);
         System.out.println("client_id: " + identity.clientId());
