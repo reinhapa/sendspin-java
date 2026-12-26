@@ -78,7 +78,7 @@ public final class SendspinClient implements AutoCloseable {
     private final CipherSuite suite;
     private final PairingStore pairingStore;
     private final String clientName;
-    private final AudioPlayer audioPlayer = new AudioPlayer();
+    private final AudioPlayer audioPlayer;
     private final ClockTimeFilter timeFilter = new ClockTimeFilter();
     private final PlayerState playerState = new PlayerState();
     private final MetadataState metadataState = new MetadataState();
@@ -123,11 +123,17 @@ public final class SendspinClient implements AutoCloseable {
 
     public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite, PairingStore pairingStore,
             String clientName) {
+        this(uri, identity, suite, pairingStore, clientName, null);
+    }
+
+    public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite, PairingStore pairingStore,
+            String clientName, javax.sound.sampled.Mixer.Info audioOutputDevice) {
         this.uri = uri;
         this.identity = identity;
         this.suite = suite;
         this.pairingStore = pairingStore;
         this.clientName = clientName != null && !clientName.isBlank() ? clientName : defaultClientName();
+        this.audioPlayer = new AudioPlayer(audioOutputDevice);
     }
 
     private static String defaultClientName() {

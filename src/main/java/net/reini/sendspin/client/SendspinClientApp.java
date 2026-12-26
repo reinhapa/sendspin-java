@@ -1,5 +1,6 @@
 package net.reini.sendspin.client;
 
+import net.reini.sendspin.client.audio.AudioPlayer;
 import net.reini.sendspin.client.discovery.MdnsAdvertiser;
 import net.reini.sendspin.client.discovery.MdnsServerDiscovery;
 import net.reini.sendspin.client.discovery.MdnsServerDiscovery.DiscoveredServer;
@@ -18,8 +19,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.sound.sampled.Mixer;
 
 /**
  * Command-line entry point for the Sendspin pure-Java player client.
@@ -66,10 +69,11 @@ public final class SendspinClientApp {
                 + pairingStore.pairingToken(X25519.encodePublicKey(identity.keyPair().getPublic())));
         System.out.println("static pairing code (for a server's 'static_pairing_code' method): "
                 + pairingStore.staticPairingCode());
+        Mixer.Info audioOutputDevice = resolveAudioOutputDevice(pairingStore);
 
         if (args.length >= 1 && "--listen".equals(args[0])) {
             int port = args.length >= 2 ? Integer.parseInt(args[1]) : DEFAULT_LISTEN_PORT;
-            runListening(identity, pairingStore, port);
+            runListening(identity, pairingStore, port, audioOutputDevice);
             return;
         }
 
@@ -84,7 +88,7 @@ public final class SendspinClientApp {
 
         CountDownLatch shutdownLatch = new CountDownLatch(1);
         SendspinClient client = new SendspinClient(uri, identity, CipherSuite.CHACHA20_POLY1305, pairingStore,
-                pairingStore.clientName());
+                pairingStore.clientName(), audioOutputDevice);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             client.close();
             shutdownLatch.countDown();
@@ -134,12 +138,12 @@ public final class SendspinClientApp {
      * closes. The spec's full activities-based ranking/arbitration (playback vs. pairing,
      * last-playback server, displacement) is not implemented.
      */
-    private static void runListening(ClientIdentity identity, PairingStore pairingStore, int port)
-            throws Exception {
+    private static void runListening(ClientIdentity identity, PairingStore pairingStore, int port,
+            Mixer.Info audioOutputDevice) throws Exception {
         AtomicReference<SendspinClient> admitted = new AtomicReference<>();
         SendspinConnectionServer connectionServer = new SendspinConnectionServer(port, LISTEN_PATH, () -> {
             SendspinClient client = new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore,
-                    pairingStore.clientName());
+                    pairingStore.clientName(), audioOutputDevice);
             client.setAdmissionGate(() -> {
                 boolean admittedNow = admitted.compareAndSet(null, client);
                 if (admittedNow) {
@@ -216,6 +220,62 @@ public final class SendspinClientApp {
             }
             System.out.println("Invalid selection: \"" + line + "\". Please enter a number between 1 and "
                     + servers.size() + ".");
+        }
+    }
+
+    /**
+     * Resolves the audio output device (mixer) to play through: the one already stored in
+     * {@code pairingStore}'s configuration, if any and still available; otherwise the sole
+     * available device (if only one exists); otherwise the operator is prompted to pick one among
+     * the discovered devices (and the choice is persisted for future runs). Returns {@code null} to
+     * fall back to the platform's default output if no devices are enumerable.
+     */
+    private static Mixer.Info resolveAudioOutputDevice(PairingStore pairingStore) throws IOException {
+        List<Mixer.Info> devices = AudioPlayer.availableOutputDevices();
+        if (devices.isEmpty()) {
+            return null;
+        }
+        Optional<String> configured = pairingStore.audioOutputDevice();
+        if (configured.isPresent()) {
+            for (Mixer.Info device : devices) {
+                if (device.getName().equals(configured.get())) {
+                    return device;
+                }
+            }
+            System.out.println("Configured audio output device \"" + configured.get()
+                    + "\" is no longer available; please choose another.");
+        }
+        Mixer.Info chosen = devices.size() == 1 ? devices.get(0) : promptForAudioOutputDevice(devices);
+        pairingStore.setAudioOutputDevice(chosen.getName());
+        System.out.println("Using audio output device: " + chosen.getName());
+        return chosen;
+    }
+
+    private static Mixer.Info promptForAudioOutputDevice(List<Mixer.Info> devices) throws IOException {
+        System.out.println("Multiple audio output devices found:");
+        for (int i = 0; i < devices.size(); i++) {
+            System.out.println("  [" + (i + 1) + "] " + devices.get(i).getName());
+        }
+        BufferedReader reader =
+                new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        while (true) {
+            System.out.print("Select an audio output device [1-" + devices.size() + "]: ");
+            System.out.flush();
+            String line = reader.readLine();
+            if (line == null) {
+                throw new IllegalStateException("No input available to select an audio output device");
+            }
+            line = line.trim();
+            try {
+                int choice = Integer.parseInt(line);
+                if (choice >= 1 && choice <= devices.size()) {
+                    return devices.get(choice - 1);
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to re-prompt
+            }
+            System.out.println("Invalid selection: \"" + line + "\". Please enter a number between 1 and "
+                    + devices.size() + ".");
         }
     }
 }

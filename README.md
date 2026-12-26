@@ -52,6 +52,14 @@ pairing, last-playback server, displacement) is not implemented; see
 On first run the client generates and persists a Curve25519 identity under
 `~/.config/sendspin/identity.key`; its public key is the protocol's `client_id`.
 
+### Audio output device selection
+
+If more than one audio output device (mixer exposing a `SourceDataLine`) is available and none is
+yet configured, the client lists the discovered devices on startup and prompts you to pick one by
+number; with exactly one device, it is selected automatically. The choice is persisted under
+`audio_output_device` in `~/.config/sendspin/config.properties`, so the prompt is only shown once;
+edit that property (or delete it to be prompted again) to change the device later.
+
 ## Pairing
 
 On startup the client prints a **pairing token** (`SP:0...`), encoding its `client_id` and a
@@ -63,9 +71,9 @@ with `server/pair-finalize`, the client persists a pairing record (the server's 
 new long-term PSK) so subsequent connections authenticate with that server automatically.
 
 All pairing configuration - the pairing PSK, up to 5 pairing records, an optional fixed server
-URI that bypasses mDNS discovery, and the client's display name - is stored in
-`~/.config/sendspin/config.properties`. To configure a fixed server instead of relying on discovery
-or a command-line argument, set `server_uri` in that file, e.g.
+URI that bypasses mDNS discovery, the client's display name, and the selected audio output device -
+is stored in `~/.config/sendspin/config.properties`. To configure a fixed server instead of relying
+on discovery or a command-line argument, set `server_uri` in that file, e.g.
 `server_uri=ws://my-server.local:8927/sendspin`.
 
 The client's name, sent as `name` in `client/hello` and used to advertise itself via mDNS in
@@ -138,7 +146,8 @@ the exact message flow implemented.
   `CPACE-X25519-SHA512` PAKE implementation, pairing-code derivation/wrapping, and the gesture-gated
   pairing window used by the `static_pairing_code`/`dynamic_pairing_code` flows.
 - `net.reini.sendspin.client.time` — the 2D Kalman clock-synchronization filter.
-- `net.reini.sendspin.client.audio` — scheduled PCM playback via `javax.sound.sampled`.
+- `net.reini.sendspin.client.audio` — scheduled PCM playback via `javax.sound.sampled`, including
+  output device (mixer) enumeration and selection.
 - `net.reini.sendspin.client.protocol` — small protocol value types (binary message type
   tags, player state, metadata state, artwork channel/transfer state).
 - `net.reini.sendspin.client.transport` — the `SendspinClient` orchestrating the WebSocket

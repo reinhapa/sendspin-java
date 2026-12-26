@@ -1,10 +1,13 @@
 package net.reini.sendspin.client.audio;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
 import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.Mixer;
 import javax.sound.sampled.SourceDataLine;
 
 /**
@@ -23,6 +26,7 @@ public final class AudioPlayer implements AutoCloseable {
 
     private final LinkedBlockingQueue<Chunk> queue = new LinkedBlockingQueue<>();
     private final Thread playerThread;
+    private final Mixer.Info outputMixer;
     private volatile boolean closed;
     private volatile SourceDataLine line;
     private volatile AudioFormat currentFormat;
@@ -30,9 +34,30 @@ public final class AudioPlayer implements AutoCloseable {
     private volatile boolean muted;
 
     public AudioPlayer() {
+        this(null);
+    }
+
+    /**
+     * @param outputMixer the output device (mixer) to play through, or {@code null} to use the
+     *     platform's default audio output
+     */
+    public AudioPlayer(Mixer.Info outputMixer) {
+        this.outputMixer = outputMixer;
         this.playerThread = new Thread(this::run, "sendspin-audio-player");
         this.playerThread.setDaemon(true);
         this.playerThread.start();
+    }
+
+    /** Lists the available audio output devices (mixers exposing at least one {@link SourceDataLine}). */
+    public static List<Mixer.Info> availableOutputDevices() {
+        List<Mixer.Info> result = new ArrayList<>();
+        for (Mixer.Info info : AudioSystem.getMixerInfo()) {
+            Mixer mixer = AudioSystem.getMixer(info);
+            if (mixer.getSourceLineInfo(new DataLine.Info(SourceDataLine.class, null)).length > 0) {
+                result.add(info);
+            }
+        }
+        return result;
     }
 
     public void setFormat(int sampleRate, int channels, int bitDepth) {
@@ -48,7 +73,9 @@ public final class AudioPlayer implements AutoCloseable {
         closeLine();
         try {
             DataLine.Info info = new DataLine.Info(SourceDataLine.class, format);
-            SourceDataLine newLine = (SourceDataLine) AudioSystem.getLine(info);
+            SourceDataLine newLine = (SourceDataLine) (outputMixer != null
+                    ? AudioSystem.getMixer(outputMixer).getLine(info)
+                    : AudioSystem.getLine(info));
             newLine.open(format);
             newLine.start();
             this.line = newLine;

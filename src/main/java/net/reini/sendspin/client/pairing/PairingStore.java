@@ -30,6 +30,8 @@ import net.reini.sendspin.client.noise.Psk;
  *   <li>{@code client_name} - the client's configurable display name sent as {@code name} in
  *       {@code client/hello}, generated once as {@code sendspin-java-xxxxxx} (a random 6-digit
  *       code) if not already configured
+ *   <li>{@code audio_output_device} - the name of the selected audio output device (mixer), if the
+ *       operator has picked one (or there is only one available)
  * </ul>
  */
 public final class PairingStore {
@@ -50,15 +52,17 @@ public final class PairingStore {
     private volatile String serverUri;
     private final String staticPairingCode;
     private volatile String clientName;
+    private volatile String audioOutputDevice;
 
     private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri,
-            String staticPairingCode, String clientName) {
+            String staticPairingCode, String clientName, String audioOutputDevice) {
         this.configFile = configFile;
         this.pairingPsk = pairingPsk;
         this.records = records;
         this.serverUri = serverUri;
         this.staticPairingCode = staticPairingCode;
         this.clientName = clientName;
+        this.audioOutputDevice = audioOutputDevice;
     }
 
     public static PairingStore loadOrCreate(Path configFile) {
@@ -98,8 +102,9 @@ public final class PairingStore {
             clientName = String.format("sendspin-java-%06d", new SecureRandom().nextInt(1_000_000));
             generated = true;
         }
-        PairingStore store =
-                new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode, clientName);
+        String audioOutputDevice = properties.getProperty("audio_output_device");
+        PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode,
+                clientName, audioOutputDevice);
         if (generated) {
             store.save();
         }
@@ -151,6 +156,17 @@ public final class PairingStore {
         save();
     }
 
+    /** The configured audio output device (mixer) name, if one has been selected/stored. */
+    public Optional<String> audioOutputDevice() {
+        return audioOutputDevice == null || audioOutputDevice.isBlank() ? Optional.empty()
+                : Optional.of(audioOutputDevice);
+    }
+
+    public synchronized void setAudioOutputDevice(String audioOutputDevice) {
+        this.audioOutputDevice = audioOutputDevice;
+        save();
+    }
+
     /** Finds a persisted long-term PSK (category {@code 'lt'}) record by its {@code psk_id}, if any. */
     public synchronized Optional<Record> findByPskId(String pskId) {
         return records.stream().filter(r -> Psk.pskId(r.psk()).equals(pskId)).findFirst();
@@ -182,6 +198,9 @@ public final class PairingStore {
         properties.setProperty("client_name", clientName);
         if (serverUri != null && !serverUri.isBlank()) {
             properties.setProperty("server_uri", serverUri);
+        }
+        if (audioOutputDevice != null && !audioOutputDevice.isBlank()) {
+            properties.setProperty("audio_output_device", audioOutputDevice);
         }
         for (int i = 0; i < records.size(); i++) {
             Record record = records.get(i);
