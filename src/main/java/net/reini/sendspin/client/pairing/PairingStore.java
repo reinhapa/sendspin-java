@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Properties;
 
 import net.reini.sendspin.client.noise.Psk;
@@ -32,6 +33,8 @@ import net.reini.sendspin.client.noise.Psk;
  *       code) if not already configured
  *   <li>{@code audio_output_device} - the name of the selected audio output device (mixer), if the
  *       operator has picked one (or there is only one available)
+ *   <li>{@code audio_output_volume} - the initial output volume percentage (0-100) applied on
+ *       startup, if configured
  * </ul>
  */
 public final class PairingStore {
@@ -53,9 +56,10 @@ public final class PairingStore {
     private final String staticPairingCode;
     private volatile String clientName;
     private volatile String audioOutputDevice;
+    private volatile Integer audioOutputVolume;
 
     private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri,
-            String staticPairingCode, String clientName, String audioOutputDevice) {
+            String staticPairingCode, String clientName, String audioOutputDevice, Integer audioOutputVolume) {
         this.configFile = configFile;
         this.pairingPsk = pairingPsk;
         this.records = records;
@@ -63,6 +67,7 @@ public final class PairingStore {
         this.staticPairingCode = staticPairingCode;
         this.clientName = clientName;
         this.audioOutputDevice = audioOutputDevice;
+        this.audioOutputVolume = audioOutputVolume;
     }
 
     public static PairingStore loadOrCreate(Path configFile) {
@@ -103,8 +108,11 @@ public final class PairingStore {
             generated = true;
         }
         String audioOutputDevice = properties.getProperty("audio_output_device");
+        String storedVolume = properties.getProperty("audio_output_volume");
+        Integer audioOutputVolume = storedVolume == null || storedVolume.isBlank() ? null
+                : Integer.valueOf(storedVolume);
         PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode,
-                clientName, audioOutputDevice);
+                clientName, audioOutputDevice, audioOutputVolume);
         if (generated) {
             store.save();
         }
@@ -167,6 +175,16 @@ public final class PairingStore {
         save();
     }
 
+    /** The configured initial output volume percentage (0-100), if one has been set. */
+    public OptionalInt audioOutputVolume() {
+        return audioOutputVolume == null ? OptionalInt.empty() : OptionalInt.of(audioOutputVolume);
+    }
+
+    public synchronized void setAudioOutputVolume(int audioOutputVolume) {
+        this.audioOutputVolume = Math.max(0, Math.min(100, audioOutputVolume));
+        save();
+    }
+
     /** Finds a persisted long-term PSK (category {@code 'lt'}) record by its {@code psk_id}, if any. */
     public synchronized Optional<Record> findByPskId(String pskId) {
         return records.stream().filter(r -> Psk.pskId(r.psk()).equals(pskId)).findFirst();
@@ -201,6 +219,9 @@ public final class PairingStore {
         }
         if (audioOutputDevice != null && !audioOutputDevice.isBlank()) {
             properties.setProperty("audio_output_device", audioOutputDevice);
+        }
+        if (audioOutputVolume != null) {
+            properties.setProperty("audio_output_volume", String.valueOf(audioOutputVolume));
         }
         for (int i = 0; i < records.size(); i++) {
             Record record = records.get(i);

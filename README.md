@@ -60,6 +60,9 @@ number; with exactly one device, it is selected automatically. The choice is per
 `audio_output_device` in `~/.config/sendspin/config.properties`, so the prompt is only shown once;
 edit that property (or delete it to be prompted again) to change the device later.
 
+The initial output volume (0-100%) can be set via `audio_output_volume` in that same file; if
+absent, the player starts at its default volume (70%).
+
 ## Pairing
 
 On startup the client prints a **pairing token** (`SP:0...`), encoding its `client_id` and a

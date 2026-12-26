@@ -134,6 +134,12 @@ public final class SendspinClient implements AutoCloseable {
         this.pairingStore = pairingStore;
         this.clientName = clientName != null && !clientName.isBlank() ? clientName : defaultClientName();
         this.audioPlayer = new AudioPlayer(audioOutputDevice);
+        if (pairingStore != null) {
+            pairingStore.audioOutputVolume().ifPresent(volume -> {
+                playerState.setVolume(volume);
+                audioPlayer.setVolume(volume);
+            });
+        }
     }
 
     private static String defaultClientName() {
