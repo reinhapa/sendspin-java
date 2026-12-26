@@ -115,6 +115,7 @@ public final class SendspinClient implements AutoCloseable {
     private volatile String playerCodec = "pcm";
     private volatile FlacChunkDecoder flacDecoder;
     private volatile OpusChunkDecoder opusDecoder;
+    private volatile StateListener stateListener;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -179,6 +180,58 @@ public final class SendspinClient implements AutoCloseable {
      */
     public void setAdmissionGate(java.util.function.BooleanSupplier admissionGate) {
         this.admissionGate = admissionGate;
+    }
+
+    /**
+     * Registers a {@link StateListener} notified of {@code metadata@v1}/{@code artwork@v1} state
+     * changes and {@code player@v1} volume/mute changes, for use by an optional UI (such as the
+     * bundled Swing GUI). At most one listener is supported; a later call replaces the previous one.
+     */
+    public void setStateListener(StateListener stateListener) {
+        this.stateListener = stateListener;
+    }
+
+    /** Current player volume (0-100), as last applied locally or via {@code server/command}. */
+    public int volume() {
+        return playerState.volume();
+    }
+
+    /** Current player mute state, as last applied locally or via {@code server/command}. */
+    public boolean muted() {
+        return playerState.muted();
+    }
+
+    /**
+     * Locally sets the player's output volume (0-100, clamped), applies it to the audio output,
+     * persists it (if a {@link PairingStore} is configured) and reports the new state to the
+     * server via {@code client/state}, mirroring a deliberate operator gesture (e.g. a GUI slider).
+     */
+    public void setVolume(int volume) {
+        playerState.setVolume(volume);
+        audioPlayer.setVolume(playerState.volume());
+        if (pairingStore != null) {
+            pairingStore.setAudioOutputVolume(playerState.volume());
+        }
+        sendClientState();
+        notifyPlayerStateChanged();
+    }
+
+    /**
+     * Locally sets the player's mute state, applies it to the audio output and reports the new
+     * state to the server via {@code client/state}, mirroring a deliberate operator gesture.
+     */
+    public void setMuted(boolean muted) {
+        playerState.setMuted(muted);
+        audioPlayer.setMuted(muted);
+        sendClientState();
+        notifyPlayerStateChanged();
+    }
+
+    private void notifyPlayerStateChanged() {
+        StateListener listener = stateListener;
+        if (listener != null) {
+            listener.onPlayerStateChanged(playerState.volume(), playerState.muted());
+        }
     }
 
     /**
@@ -778,6 +831,10 @@ public final class SendspinClient implements AutoCloseable {
     private void applyMetadata(Map<String, Object> metadata) {
         metadataState.apply(metadata);
         System.out.println("Now playing: " + metadataState);
+        StateListener listener = stateListener;
+        if (listener != null) {
+            listener.onMetadataChanged(metadataState);
+        }
     }
 
     private void handleArtworkBinary(int channel, byte[] message) {
@@ -843,6 +900,10 @@ public final class SendspinClient implements AutoCloseable {
         } else {
             System.out.println("Artwork channel " + channel + " updated (" + data.length + " bytes)");
         }
+        StateListener listener = stateListener;
+        if (listener != null) {
+            listener.onArtworkChanged(channel, data);
+        }
     }
 
     private void handleServerCommand(Map<String, Object> payload) {
@@ -861,6 +922,7 @@ public final class SendspinClient implements AutoCloseable {
         audioPlayer.setVolume(playerState.volume());
         audioPlayer.setMuted(playerState.muted());
         sendClientState();
+        notifyPlayerStateChanged();
     }
 
     // ---------------------------------------------------------------- sending helpers
@@ -903,6 +965,30 @@ public final class SendspinClient implements AutoCloseable {
             if (webSocket != null) {
                 webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "client/goodbye");
             }
+        }
+    }
+
+    /**
+     * Notified of {@code metadata@v1}/{@code artwork@v1} state changes and {@code player@v1}
+     * volume/mute changes, for use by an optional UI such as the bundled Swing GUI. All methods
+     * are invoked on internal client threads (scheduler or WebSocket listener callbacks), never on
+     * a UI thread; implementations must hop to the UI thread themselves (e.g. via
+     * {@code SwingUtilities.invokeLater}).
+     */
+    public interface StateListener {
+        /** Invoked once a {@code server/state} metadata update has taken effect (after any scheduling). */
+        default void onMetadataChanged(MetadataState metadata) {
+        }
+
+        /**
+         * Invoked once a scheduled artwork image for {@code channel} has taken effect; {@code imageData}
+         * is empty when the channel's artwork was cleared.
+         */
+        default void onArtworkChanged(int channel, byte[] imageData) {
+        }
+
+        /** Invoked after a local or server-commanded volume/mute change has taken effect. */
+        default void onPlayerStateChanged(int volume, boolean muted) {
         }
     }
 

@@ -63,6 +63,19 @@ edit that property (or delete it to be prompted again) to change the device late
 The initial output volume (0-100%) can be set via `audio_output_volume` in that same file; if
 absent, the player starts at its default volume (70%).
 
+### Optional GUI
+
+Passing `--gui` in addition to any of the above modes opens a minimal Swing window
+(`net.reini.sendspin.client.ui.SendspinClientFrame`) showing the current `metadata@v1` track
+information and `artwork@v1` album art, with a volume slider and mute checkbox that control the
+`player@v1` state (changes are reported to the server via `client/state`, just like a
+server-initiated `server/command`):
+
+```
+./gradlew run --args="--gui ws://<server-host>:8927/sendspin"
+./gradlew run --args="--gui --listen"
+```
+
 ## Pairing
 
 On startup the client prints a **pairing token** (`SP:0...`), encoding its `client_id` and a
@@ -127,9 +140,11 @@ large) specification to keep the implementation tractable:
 - **Roles**: `player@v1` (volume, mute, output delay, synchronized PCM playback), `metadata@v1`
   (track title/artist/album/year/progress, including scheduled updates), and `artwork@v1` (one
   album-art channel, requesting 512x512 JPEG; the announce/part/cancel binary image transfer and
-  its clock-scheduled current/pending image semantics are implemented, but received images are only
-  logged, not displayed) are implemented. `source@v1`, `controller@v1`, `visualizer@v1`, `color@v1`
-  and multichannel speaker groups are not implemented.
+  its clock-scheduled current/pending image semantics are implemented) are implemented. Received
+  metadata/artwork are logged to the console, and can optionally be displayed - along with
+  volume/mute controls - via the `--gui` Swing window (see [Optional GUI](#optional-gui)).
+  `source@v1`, `controller@v1`, `visualizer@v1`, `color@v1` and multichannel speaker groups are not
+  implemented.
 - The in-band re-handshake that promotes a connection to a newly paired long-term PSK without
   reconnecting is not handled; the new PSK takes effect on the next connection instead.
 
@@ -159,3 +174,5 @@ the exact message flow implemented.
 - `net.reini.sendspin.client.transport.server` — a minimal pure-Java RFC 6455 WebSocket *server*
   (HTTP Upgrade handshake + frame reader/writer) used to accept incoming server-initiated
   connections, since `java.net.http` only provides a WebSocket client.
+- `net.reini.sendspin.client.ui` — the optional Swing GUI (`--gui`) displaying metadata/artwork and
+  volume/mute controls.

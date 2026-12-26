@@ -11,6 +11,7 @@ import net.reini.sendspin.client.pairing.PairingStore;
 import net.reini.sendspin.client.pairing.PairingWindow;
 import net.reini.sendspin.client.transport.SendspinClient;
 import net.reini.sendspin.client.transport.server.SendspinConnectionServer;
+import net.reini.sendspin.client.ui.SendspinClientFrame;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -27,7 +28,7 @@ import javax.sound.sampled.Mixer;
 /**
  * Command-line entry point for the Sendspin pure-Java player client.
  *
- * <p>Usage: {@code sendspin-client [ws://host:port/sendspin] | --listen [port]}
+ * <p>Usage: {@code sendspin-client [--gui] [ws://host:port/sendspin] | --listen [port]}
  *
  * <p>This client implements the {@code player@v1} role only: it establishes a Noise-encrypted
  * WebSocket connection to a Sendspin server, synchronizes its clock, and plays back synchronized PCM
@@ -49,6 +50,10 @@ import javax.sound.sampled.Mixer;
  * (RECOMMENDED by the spec): the client advertises itself via mDNS as
  * {@code _sendspin._tcp.local.} (port {@code 8928} by default) and accepts incoming WebSocket
  * connections from Sendspin servers that discover it, rather than dialing out itself.
+ *
+ * <p>Passing {@code --gui} additionally opens a minimal Swing window displaying the current
+ * {@code metadata@v1} track information and {@code artwork@v1} album art, with a volume slider and
+ * mute checkbox controlling the {@code player@v1} state.
  */
 public final class SendspinClientApp {
 
@@ -60,6 +65,17 @@ public final class SendspinClientApp {
     }
 
     public static void main(String[] args) throws Exception {
+        boolean gui = false;
+        List<String> remaining = new java.util.ArrayList<>();
+        for (String arg : args) {
+            if ("--gui".equals(arg)) {
+                gui = true;
+            } else {
+                remaining.add(arg);
+            }
+        }
+        args = remaining.toArray(new String[0]);
+
         Path identityFile = Path.of(System.getProperty("user.home"), ".config", "sendspin", "identity.key");
         Path configFile = Path.of(System.getProperty("user.home"), ".config", "sendspin", "config.properties");
         ClientIdentity identity = ClientIdentity.loadOrCreate(identityFile);
@@ -73,7 +89,7 @@ public final class SendspinClientApp {
 
         if (args.length >= 1 && "--listen".equals(args[0])) {
             int port = args.length >= 2 ? Integer.parseInt(args[1]) : DEFAULT_LISTEN_PORT;
-            runListening(identity, pairingStore, port, audioOutputDevice);
+            runListening(identity, pairingStore, port, audioOutputDevice, gui);
             return;
         }
 
@@ -97,7 +113,18 @@ public final class SendspinClientApp {
         client.connect().join();
         System.out.println("Connected to " + uri + ", playing synchronized audio. Press Ctrl+C to exit.");
         startPairingGestureListener(client);
+        if (gui) {
+            showGui(client);
+        }
         shutdownLatch.await();
+    }
+
+    /**
+     * Opens the optional Swing GUI ({@code --gui} command-line flag), displaying
+     * {@code metadata@v1}/{@code artwork@v1} state and volume/mute controls for the given client.
+     */
+    private static void showGui(SendspinClient client) {
+        javax.swing.SwingUtilities.invokeLater(() -> new SendspinClientFrame(client).setVisible(true));
     }
 
     /**
@@ -139,7 +166,7 @@ public final class SendspinClientApp {
      * last-playback server, displacement) is not implemented.
      */
     private static void runListening(ClientIdentity identity, PairingStore pairingStore, int port,
-            Mixer.Info audioOutputDevice) throws Exception {
+            Mixer.Info audioOutputDevice, boolean gui) throws Exception {
         AtomicReference<SendspinClient> admitted = new AtomicReference<>();
         SendspinConnectionServer connectionServer = new SendspinConnectionServer(port, LISTEN_PATH, () -> {
             SendspinClient client = new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore,
@@ -148,6 +175,9 @@ public final class SendspinClientApp {
                 boolean admittedNow = admitted.compareAndSet(null, client);
                 if (admittedNow) {
                     startPairingGestureListener(client);
+                    if (gui) {
+                        showGui(client);
+                    }
                 }
                 return admittedNow;
             });
