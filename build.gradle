@@ -26,6 +26,10 @@ application {
     mainClass = 'net.reini.sendspin.client.SendspinClientApp'
 }
 
+tasks.named('run') {
+    standardInput = System.in
+}
+
 tasks.named('test') {
     useJUnitPlatform()
 }
