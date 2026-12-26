@@ -83,7 +83,8 @@ public final class SendspinClientApp {
         }
 
         CountDownLatch shutdownLatch = new CountDownLatch(1);
-        SendspinClient client = new SendspinClient(uri, identity, CipherSuite.CHACHA20_POLY1305, pairingStore);
+        SendspinClient client = new SendspinClient(uri, identity, CipherSuite.CHACHA20_POLY1305, pairingStore,
+                pairingStore.clientName());
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             client.close();
             shutdownLatch.countDown();
@@ -137,8 +138,8 @@ public final class SendspinClientApp {
             throws Exception {
         AtomicReference<SendspinClient> admitted = new AtomicReference<>();
         SendspinConnectionServer connectionServer = new SendspinConnectionServer(port, LISTEN_PATH, () -> {
-            SendspinClient client =
-                    new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore);
+            SendspinClient client = new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore,
+                    pairingStore.clientName());
             client.setAdmissionGate(() -> {
                 boolean admittedNow = admitted.compareAndSet(null, client);
                 if (admittedNow) {
@@ -150,7 +151,7 @@ public final class SendspinClientApp {
         });
         connectionServer.start();
 
-        MdnsAdvertiser advertiser = new MdnsAdvertiser("sendspin-java", port, LISTEN_PATH);
+        MdnsAdvertiser advertiser = new MdnsAdvertiser(pairingStore.clientName(), port, LISTEN_PATH);
         advertiser.start();
 
         System.out.println("Listening for server-initiated connections on ws://<this-host>:" + port + LISTEN_PATH

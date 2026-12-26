@@ -62,10 +62,16 @@ to the pairing PSK, activates `'pairing'`, and the client replies with `client/p
 with `server/pair-finalize`, the client persists a pairing record (the server's `server_id` and the
 new long-term PSK) so subsequent connections authenticate with that server automatically.
 
-All pairing configuration - the pairing PSK, up to 5 pairing records, and an optional fixed server
-URI that bypasses mDNS discovery - is stored in `~/.config/sendspin/config.properties`. To configure a
-fixed server instead of relying on discovery or a command-line argument, set `server_uri` in that
-file, e.g. `server_uri=ws://my-server.local:8927/sendspin`.
+All pairing configuration - the pairing PSK, up to 5 pairing records, an optional fixed server
+URI that bypasses mDNS discovery, and the client's display name - is stored in
+`~/.config/sendspin/config.properties`. To configure a fixed server instead of relying on discovery
+or a command-line argument, set `server_uri` in that file, e.g.
+`server_uri=ws://my-server.local:8927/sendspin`.
+
+The client's name, sent as `name` in `client/hello` and used to advertise itself via mDNS in
+`--listen` mode, defaults to `sendspin-java-xxxxxx` (a random 6-digit code generated once on first
+use) and is persisted under `client_name`. To use a custom name, set `client_name` in that file,
+e.g. `client_name=living-room-player`.
 
 The client also implements both **code-based** pairing methods, which authenticate over an
 unpaired (Sentinel-keyed) connection using **CPACE-X25519-SHA512** (a from-scratch, pure-Java PAKE

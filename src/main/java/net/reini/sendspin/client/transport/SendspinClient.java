@@ -70,7 +70,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SendspinClient implements AutoCloseable {
 
     private static final int NOISE_VERSION = 1;
-    private static final String CLIENT_NAME = "sendspin-java";
     private static final byte[] SERVER_AD = "server".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] CLIENT_AD = "client".getBytes(StandardCharsets.US_ASCII);
 
@@ -78,6 +77,7 @@ public final class SendspinClient implements AutoCloseable {
     private final ClientIdentity identity;
     private final CipherSuite suite;
     private final PairingStore pairingStore;
+    private final String clientName;
     private final AudioPlayer audioPlayer = new AudioPlayer();
     private final ClockTimeFilter timeFilter = new ClockTimeFilter();
     private final PlayerState playerState = new PlayerState();
@@ -118,10 +118,20 @@ public final class SendspinClient implements AutoCloseable {
     }
 
     public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite, PairingStore pairingStore) {
+        this(uri, identity, suite, pairingStore, null);
+    }
+
+    public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite, PairingStore pairingStore,
+            String clientName) {
         this.uri = uri;
         this.identity = identity;
         this.suite = suite;
         this.pairingStore = pairingStore;
+        this.clientName = clientName != null && !clientName.isBlank() ? clientName : defaultClientName();
+    }
+
+    private static String defaultClientName() {
+        return String.format("sendspin-java-%06d", new java.security.SecureRandom().nextInt(1_000_000));
     }
 
     public CompletableFuture<Void> connect() {
@@ -343,7 +353,7 @@ public final class SendspinClient implements AutoCloseable {
 
     private void sendClientHello() {
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("name", CLIENT_NAME);
+        payload.put("name", clientName);
         payload.put("supported_roles", List.of("player@v1", "metadata@v1", "artwork@v1"));
         Map<String, Object> support = new LinkedHashMap<>();
         Map<String, Object> format = new LinkedHashMap<>();

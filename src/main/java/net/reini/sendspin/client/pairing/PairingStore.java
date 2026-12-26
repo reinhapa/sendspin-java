@@ -27,6 +27,9 @@ import net.reini.sendspin.client.noise.Psk;
  *   <li>{@code pairing.<n>.server_id}/{@code pairing.<n>.psk} - up to {@link #MAX_RECORDS} persisted
  *       pairing records (long-term PSK per paired {@code server_id}), ordered least-recently-used
  *       first so the oldest is evicted first when a new pairing is established at capacity
+ *   <li>{@code client_name} - the client's configurable display name sent as {@code name} in
+ *       {@code client/hello}, generated once as {@code sendspin-java-xxxxxx} (a random 6-digit
+ *       code) if not already configured
  * </ul>
  */
 public final class PairingStore {
@@ -46,14 +49,16 @@ public final class PairingStore {
     private final List<Record> records;
     private volatile String serverUri;
     private final String staticPairingCode;
+    private volatile String clientName;
 
     private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri,
-            String staticPairingCode) {
+            String staticPairingCode, String clientName) {
         this.configFile = configFile;
         this.pairingPsk = pairingPsk;
         this.records = records;
         this.serverUri = serverUri;
         this.staticPairingCode = staticPairingCode;
+        this.clientName = clientName;
     }
 
     public static PairingStore loadOrCreate(Path configFile) {
@@ -88,7 +93,13 @@ public final class PairingStore {
             staticPairingCode = String.format("%08d", new SecureRandom().nextInt(100_000_000));
             generated = true;
         }
-        PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode);
+        String clientName = properties.getProperty("client_name");
+        if (clientName == null || clientName.isBlank()) {
+            clientName = String.format("sendspin-java-%06d", new SecureRandom().nextInt(1_000_000));
+            generated = true;
+        }
+        PairingStore store =
+                new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode, clientName);
         if (generated) {
             store.save();
         }
@@ -130,6 +141,16 @@ public final class PairingStore {
         save();
     }
 
+    /** The client's configurable display name, sent as {@code name} in {@code client/hello}. */
+    public String clientName() {
+        return clientName;
+    }
+
+    public synchronized void setClientName(String clientName) {
+        this.clientName = clientName;
+        save();
+    }
+
     /** Finds a persisted long-term PSK (category {@code 'lt'}) record by its {@code psk_id}, if any. */
     public synchronized Optional<Record> findByPskId(String pskId) {
         return records.stream().filter(r -> Psk.pskId(r.psk()).equals(pskId)).findFirst();
@@ -158,6 +179,7 @@ public final class PairingStore {
         Properties properties = new Properties();
         properties.setProperty("pairing_psk", B64.encodeToString(pairingPsk));
         properties.setProperty("static_pairing_code", staticPairingCode);
+        properties.setProperty("client_name", clientName);
         if (serverUri != null && !serverUri.isBlank()) {
             properties.setProperty("server_uri", serverUri);
         }
