@@ -8,6 +8,7 @@ import net.reini.sendspin.client.noise.HandshakeResult;
 import net.reini.sendspin.client.noise.Psk;
 import net.reini.sendspin.client.noise.ResponderHandshake;
 import net.reini.sendspin.client.noise.X25519;
+import net.reini.sendspin.client.pairing.PairingStore;
 import net.reini.sendspin.client.protocol.BinaryType;
 import net.reini.sendspin.client.protocol.PlayerState;
 import net.reini.sendspin.client.time.ClockTimeFilter;
@@ -19,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.PublicKey;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -40,9 +42,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * unpaired access), then exchanges encrypted control messages and renders incoming PCM audio chunks
  * through {@link AudioPlayer}.
  *
+ * <p>Supports the mandatory pairing PSK flow (when constructed with a {@link PairingStore}):
+ * {@code server/activate} with {@code pairing.method == 'pairing_psk'} triggers
+ * {@code client/pair-init}/{@code client/pair-finalize}, and the delivered long-term PSK is persisted
+ * on {@code server/pair-finalize} for use (category {@code 'lt'}) in future handshakes.
+ *
  * <p>Known limitations: only the {@code pcm} codec is advertised/decoded (the only codec every server
- * MUST support at 16-bit), and only the {@code pairing_psk}/Sentinel unpaired-access path is supported
- * (no PAKE-based pairing flows, artwork/visualizer/controller/metadata/source roles).
+ * MUST support at 16-bit); code-based (PAKE) pairing flows, artwork/visualizer/controller/metadata/
+ * source roles, and the in-band re-handshake that promotes a pairing-PSK connection to the new
+ * long-term PSK without reconnecting are not implemented.
  */
 public final class SendspinClient implements AutoCloseable {
 
@@ -52,6 +60,7 @@ public final class SendspinClient implements AutoCloseable {
     private final URI uri;
     private final ClientIdentity identity;
     private final CipherSuite suite;
+    private final PairingStore pairingStore;
     private final AudioPlayer audioPlayer = new AudioPlayer();
     private final ClockTimeFilter timeFilter = new ClockTimeFilter();
     private final PlayerState playerState = new PlayerState();
@@ -69,6 +78,10 @@ public final class SendspinClient implements AutoCloseable {
     private volatile ResponderHandshake handshake;
     private volatile HandshakeResult handshakeResult;
     private volatile boolean initialStateSent;
+    private volatile boolean timeSyncStarted;
+    private volatile String serverId;
+    private volatile int pairingIndex;
+    private volatile byte[] pendingLongTermPsk;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -76,9 +89,14 @@ public final class SendspinClient implements AutoCloseable {
     private ByteArrayOutputStream fragmentBuffer;
 
     public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite) {
+        this(uri, identity, suite, null);
+    }
+
+    public SendspinClient(URI uri, ClientIdentity identity, CipherSuite suite, PairingStore pairingStore) {
         this.uri = uri;
         this.identity = identity;
         this.suite = suite;
+        this.pairingStore = pairingStore;
     }
 
     public CompletableFuture<Void> connect() {
@@ -121,7 +139,7 @@ public final class SendspinClient implements AutoCloseable {
     private void handleServerInit(Map<String, Object> payload) {
         // Re-serialize exactly as received is not available here; reconstruct canonical bytes instead.
         // We captured the raw text in the listener before parsing (see Listener#onText).
-        String serverId = String.valueOf(payload.get("server_id"));
+        serverId = String.valueOf(payload.get("server_id"));
         serverStaticKey = X25519.decodePublicKey(Base64.getUrlDecoder().decode(serverId));
     }
 
@@ -143,8 +161,23 @@ public final class SendspinClient implements AutoCloseable {
         if ("sn".equals(pskCategory) && Psk.SENTINEL_ID.equals(pskId)) {
             return Psk.SENTINEL;
         }
-        // No persisted pairing records in this minimal implementation; fall back to the Sentinel PSK,
-        // which lets the server admit an unpaired, playback-only session if it allows unpaired access.
+        if (pairingStore != null) {
+            if ("pr".equals(pskCategory) && pairingStore.pairingPskId().equals(pskId)) {
+                return pairingStore.pairingPsk();
+            }
+            if ("lt".equals(pskCategory)) {
+                var record = pairingStore.findByPskId(pskId).orElse(null);
+                if (record != null) {
+                    if (!record.serverId().equals(serverId)) {
+                        throw new IllegalStateException(
+                                "long-term PSK psk_id matched a record for a different server_id");
+                    }
+                    return record.psk();
+                }
+            }
+        }
+        // No matching pairing/long-term record: fall back to the Sentinel PSK, which lets the server
+        // admit an unpaired, playback-only session if it allows unpaired access.
         return Psk.SENTINEL_ID.equals(pskId) ? Psk.SENTINEL : null;
     }
 
@@ -216,7 +249,16 @@ public final class SendspinClient implements AutoCloseable {
             case "stream/end" -> audioPlayer.clear();
             case "server/command" -> handleServerCommand(payload);
             case "group/update" -> { /* no-op: not needed for basic playback */ }
-            case "server/unpair" -> { /* no pairing record is ever stored, so this is a no-op */ }
+            case "server/pair-finalize" -> handlePairFinalize();
+            case "pair/abort" -> {
+                System.err.println("pair/abort: " + payload.get("reason"));
+                pendingLongTermPsk = null;
+            }
+            case "server/unpair" -> {
+                if (pairingStore != null && serverId != null) {
+                    pairingStore.removeRecord(serverId);
+                }
+            }
             case "server/error" -> {
                 System.err.println("server/error: " + payload.get("reason"));
                 close();
@@ -246,8 +288,44 @@ public final class SendspinClient implements AutoCloseable {
     }
 
     private void handleServerActivate(Map<String, Object> payload) {
-        // `activities`/`active_roles` negotiation beyond player@v1 is out of scope for this minimal client.
-        startTimeSyncLoop();
+        // `active_roles` negotiation beyond player@v1 is out of scope for this minimal client.
+        @SuppressWarnings("unchecked")
+        List<Object> activities = (List<Object>) payload.getOrDefault("activities", List.of());
+        if (activities.contains("pairing")) {
+            handlePairingActivate(payload);
+        }
+        if (!timeSyncStarted) {
+            timeSyncStarted = true;
+            startTimeSyncLoop();
+        }
+    }
+
+    private void handlePairingActivate(Map<String, Object> payload) {
+        pairingIndex++;
+        @SuppressWarnings("unchecked")
+        Map<String, Object> pairing = (Map<String, Object>) payload.get("pairing");
+        String method = pairing == null ? null : String.valueOf(pairing.get("method"));
+        if (pairingStore == null || !"pairing_psk".equals(method) || handshake == null
+                || !"pr".equals(handshake.pskCategory())) {
+            sendEncryptedJson("pair/abort",
+                    Map.of("pairing_index", pairingIndex, "reason", "method_not_supported"));
+            return;
+        }
+        // Pairing PSK flow: client/pair-init immediately followed by client/pair-finalize, without
+        // waiting for a server response (no PAKE round is used by this method).
+        sendEncryptedJson("client/pair-init", Map.of("pairing_index", pairingIndex));
+        pendingLongTermPsk = new byte[32];
+        new SecureRandom().nextBytes(pendingLongTermPsk);
+        String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(pendingLongTermPsk);
+        sendEncryptedJson("client/pair-finalize", Map.of("long_term_psk", encoded));
+    }
+
+    private void handlePairFinalize() {
+        if (pendingLongTermPsk != null && pairingStore != null && serverId != null) {
+            pairingStore.storeRecord(serverId, pendingLongTermPsk);
+            System.out.println("Paired with server_id=" + serverId + "; long-term PSK persisted.");
+        }
+        pendingLongTermPsk = null;
     }
 
     private void startTimeSyncLoop() {

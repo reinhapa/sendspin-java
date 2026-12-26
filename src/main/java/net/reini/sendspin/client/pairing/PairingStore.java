@@ -1,0 +1,167 @@
+package net.reini.sendspin.client.pairing;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+import java.util.Properties;
+
+import net.reini.sendspin.client.noise.Psk;
+
+/**
+ * Persists the configuration needed for pairing and for a fixed (explicitly configured) Sendspin
+ * server, in {@code ~/.sendspin/config.properties}:
+ *
+ * <ul>
+ *   <li>{@code pairing_psk} - the client's long-lived, per-device pairing PSK (generated once from
+ *       a CSPRNG on first use), distributed to operators as a {@link PairingToken}
+ *   <li>{@code server.uri} - an optional fixed server URI that bypasses mDNS discovery
+ *   <li>{@code pairing.<n>.server_id}/{@code pairing.<n>.psk} - up to {@link #MAX_RECORDS} persisted
+ *       pairing records (long-term PSK per paired {@code server_id}), ordered least-recently-used
+ *       first so the oldest is evicted first when a new pairing is established at capacity
+ * </ul>
+ */
+public final class PairingStore {
+
+    /** Per the spec, a client MUST be able to store at least 5 pairing records. */
+    public static final int MAX_RECORDS = 5;
+
+    private static final Base64.Encoder B64 = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder B64D = Base64.getUrlDecoder();
+
+    /** A persisted pairing record: the server's identity and the long-term PSK established with it. */
+    public record Record(String serverId, byte[] psk) {
+    }
+
+    private final Path configFile;
+    private final byte[] pairingPsk;
+    private final List<Record> records;
+    private volatile String serverUri;
+
+    private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri) {
+        this.configFile = configFile;
+        this.pairingPsk = pairingPsk;
+        this.records = records;
+        this.serverUri = serverUri;
+    }
+
+    public static PairingStore loadOrCreate(Path configFile) {
+        Properties properties = new Properties();
+        if (Files.isRegularFile(configFile)) {
+            try (InputStream in = Files.newInputStream(configFile)) {
+                properties.load(in);
+            } catch (IOException e) {
+                throw new UncheckedIOException("failed to load " + configFile, e);
+            }
+        }
+        byte[] pairingPsk;
+        String storedPsk = properties.getProperty("pairing_psk");
+        boolean generated = storedPsk == null;
+        if (generated) {
+            pairingPsk = new byte[32];
+            new SecureRandom().nextBytes(pairingPsk);
+        } else {
+            pairingPsk = B64D.decode(storedPsk);
+        }
+        List<Record> records = new ArrayList<>();
+        for (int i = 0; i < MAX_RECORDS; i++) {
+            String serverId = properties.getProperty("pairing." + i + ".server_id");
+            String psk = properties.getProperty("pairing." + i + ".psk");
+            if (serverId != null && psk != null) {
+                records.add(new Record(serverId, B64D.decode(psk)));
+            }
+        }
+        String serverUri = properties.getProperty("server.uri");
+        PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri);
+        if (generated) {
+            store.save();
+        }
+        return store;
+    }
+
+    /** The client's pairing PSK (category {@code 'pr'}). */
+    public byte[] pairingPsk() {
+        return pairingPsk;
+    }
+
+    public String pairingPskId() {
+        return Psk.pskId(pairingPsk);
+    }
+
+    /** The pairing token (version 0) an operator enters into a server to begin the pairing PSK flow. */
+    public String pairingToken(byte[] clientStaticPublicKeyRaw) {
+        byte[] payload = new byte[64];
+        System.arraycopy(clientStaticPublicKeyRaw, 0, payload, 0, 32);
+        System.arraycopy(pairingPsk, 0, payload, 32, 32);
+        return PairingToken.encode(PairingToken.VERSION_PAIRING_PSK, payload);
+    }
+
+    /** An explicitly configured fixed server URI, bypassing mDNS discovery. */
+    public Optional<URI> fixedServerUri() {
+        return serverUri == null || serverUri.isBlank() ? Optional.empty() : Optional.of(URI.create(serverUri));
+    }
+
+    public synchronized void setFixedServerUri(URI uri) {
+        this.serverUri = uri.toString();
+        save();
+    }
+
+    /** Finds a persisted long-term PSK (category {@code 'lt'}) record by its {@code psk_id}, if any. */
+    public synchronized Optional<Record> findByPskId(String pskId) {
+        return records.stream().filter(r -> Psk.pskId(r.psk()).equals(pskId)).findFirst();
+    }
+
+    /**
+     * Persists a new/updated pairing record, replacing any existing record for {@code serverId} and
+     * evicting the least-recently-used record if storage is at capacity.
+     */
+    public synchronized void storeRecord(String serverId, byte[] psk) {
+        records.removeIf(r -> r.serverId().equals(serverId));
+        while (records.size() >= MAX_RECORDS) {
+            records.remove(0);
+        }
+        records.add(new Record(serverId, psk));
+        save();
+    }
+
+    public synchronized void removeRecord(String serverId) {
+        if (records.removeIf(r -> r.serverId().equals(serverId))) {
+            save();
+        }
+    }
+
+    private void save() {
+        Properties properties = new Properties();
+        properties.setProperty("pairing_psk", B64.encodeToString(pairingPsk));
+        if (serverUri != null && !serverUri.isBlank()) {
+            properties.setProperty("server.uri", serverUri);
+        }
+        for (int i = 0; i < records.size(); i++) {
+            Record record = records.get(i);
+            properties.setProperty("pairing." + i + ".server_id", record.serverId());
+            properties.setProperty("pairing." + i + ".psk", B64.encodeToString(record.psk()));
+        }
+        writeProperties(properties);
+    }
+
+    private void writeProperties(Properties properties) {
+        try {
+            if (configFile.getParent() != null) {
+                Files.createDirectories(configFile.getParent());
+            }
+            try (OutputStream out = Files.newOutputStream(configFile)) {
+                properties.store(out, "Sendspin client configuration - pairing PSK, pairing records, fixed server");
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("failed to save " + configFile, e);
+        }
+    }
+}

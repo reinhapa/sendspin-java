@@ -4,6 +4,8 @@ import net.reini.sendspin.client.discovery.MdnsServerDiscovery;
 import net.reini.sendspin.client.discovery.MdnsServerDiscovery.DiscoveredServer;
 import net.reini.sendspin.client.identity.ClientIdentity;
 import net.reini.sendspin.client.noise.CipherSuite;
+import net.reini.sendspin.client.noise.X25519;
+import net.reini.sendspin.client.pairing.PairingStore;
 import net.reini.sendspin.client.transport.SendspinClient;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -22,12 +24,18 @@ import java.util.concurrent.CountDownLatch;
  *
  * <p>This client implements the {@code player@v1} role only: it establishes a Noise-encrypted
  * WebSocket connection to a Sendspin server, synchronizes its clock, and plays back synchronized PCM
- * audio chunks using {@code javax.sound.sampled}. Pairing (PAKE) is out of scope; the client relies
- * on the server's Sentinel / unpaired-access support.
+ * audio chunks using {@code javax.sound.sampled}. The client supports the mandatory pairing PSK
+ * method (printed on startup as a pairing token to enter into a server); code-based (PAKE) pairing
+ * flows are out of scope and the client otherwise relies on the server's Sentinel/unpaired-access
+ * support.
  *
- * <p>If no server URI is given on the command line, the client browses mDNS for
- * {@code _sendspin-server._tcp.local.} (the client-initiated discovery mode defined by the spec) and
- * connects to the first server found.
+ * <p>Configuration needed for pairing (the client's pairing PSK) and pairing records (long-term
+ * PSKs persisted per paired server), as well as an optional fixed server URI, are stored in
+ * {@code ~/.sendspin/config.properties}.
+ *
+ * <p>If no server URI is given on the command line or configured as a fixed server, the client
+ * browses mDNS for {@code _sendspin-server._tcp.local.} (the client-initiated discovery mode
+ * defined by the spec) and connects to the first server found.
  */
 public final class SendspinClientApp {
 
@@ -37,13 +45,25 @@ public final class SendspinClientApp {
     }
 
     public static void main(String[] args) throws Exception {
-        URI uri = args.length >= 1 ? URI.create(args[0]) : discoverServerUri();
         Path identityFile = Path.of(System.getProperty("user.home"), ".sendspin", "identity.key");
+        Path configFile = Path.of(System.getProperty("user.home"), ".sendspin", "config.properties");
         ClientIdentity identity = ClientIdentity.loadOrCreate(identityFile);
+        PairingStore pairingStore = PairingStore.loadOrCreate(configFile);
         System.out.println("client_id: " + identity.clientId());
+        System.out.println("pairing token (enter into a server to pair): "
+                + pairingStore.pairingToken(X25519.encodePublicKey(identity.keyPair().getPublic())));
+
+        URI uri;
+        if (args.length >= 1) {
+            uri = URI.create(args[0]);
+        } else {
+            uri = pairingStore.fixedServerUri().isPresent()
+                    ? pairingStore.fixedServerUri().get()
+                    : discoverServerUri();
+        }
 
         CountDownLatch shutdownLatch = new CountDownLatch(1);
-        SendspinClient client = new SendspinClient(uri, identity, CipherSuite.CHACHA20_POLY1305);
+        SendspinClient client = new SendspinClient(uri, identity, CipherSuite.CHACHA20_POLY1305, pairingStore);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             client.close();
             shutdownLatch.countDown();
