@@ -7,6 +7,7 @@ import net.reini.sendspin.client.identity.ClientIdentity;
 import net.reini.sendspin.client.noise.CipherSuite;
 import net.reini.sendspin.client.noise.X25519;
 import net.reini.sendspin.client.pairing.PairingStore;
+import net.reini.sendspin.client.pairing.PairingWindow;
 import net.reini.sendspin.client.transport.SendspinClient;
 import net.reini.sendspin.client.transport.server.SendspinConnectionServer;
 import java.io.BufferedReader;
@@ -28,9 +29,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>This client implements the {@code player@v1} role only: it establishes a Noise-encrypted
  * WebSocket connection to a Sendspin server, synchronizes its clock, and plays back synchronized PCM
  * audio chunks using {@code javax.sound.sampled}. The client supports the mandatory pairing PSK
- * method (printed on startup as a pairing token to enter into a server); code-based (PAKE) pairing
- * flows are out of scope and the client otherwise relies on the server's Sentinel/unpaired-access
- * support.
+ * method (printed on startup as a pairing token to enter into a server) as well as the
+ * {@code static_pairing_code} (printed on startup) and {@code dynamic_pairing_code} (emitted to
+ * the console once a pairing attempt derives it) PAKE-based methods; both are gesture-gated behind
+ * a pairing window the operator opens by typing {@code pair} at the console.
  *
  * <p>Configuration needed for pairing (the client's pairing PSK) and pairing records (long-term
  * PSKs persisted per paired server), as well as an optional fixed server URI, are stored in
@@ -62,6 +64,8 @@ public final class SendspinClientApp {
         System.out.println("client_id: " + identity.clientId());
         System.out.println("pairing token (enter into a server to pair): "
                 + pairingStore.pairingToken(X25519.encodePublicKey(identity.keyPair().getPublic())));
+        System.out.println("static pairing code (for a server's 'static_pairing_code' method): "
+                + pairingStore.staticPairingCode());
 
         if (args.length >= 1 && "--listen".equals(args[0])) {
             int port = args.length >= 2 ? Integer.parseInt(args[1]) : DEFAULT_LISTEN_PORT;
@@ -87,7 +91,36 @@ public final class SendspinClientApp {
 
         client.connect().join();
         System.out.println("Connected to " + uri + ", playing synchronized audio. Press Ctrl+C to exit.");
+        startPairingGestureListener(client);
         shutdownLatch.await();
+    }
+
+    /**
+     * Reads {@code "pair"} commands from stdin as the deliberate operator gesture required to open
+     * the code-based pairing flows' gesture-gated {@link PairingWindow}: every
+     * {@code static_pairing_code}/{@code dynamic_pairing_code} attempt is withheld until the
+     * operator types {@code pair} and presses Enter.
+     */
+    private static void startPairingGestureListener(SendspinClient client) {
+        System.out.println("Type 'pair' and press Enter to open the pairing window for a code-based pairing "
+                + "attempt (static/dynamic pairing code).");
+        Thread thread = new Thread(() -> {
+            BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            try {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if ("pair".equalsIgnoreCase(line.trim())) {
+                        client.openPairingWindow();
+                        System.out.println(
+                                "Pairing window open for " + PairingWindow.LIFETIME.toMinutes() + " minutes.");
+                    }
+                }
+            } catch (IOException ignored) {
+                // stdin closed; nothing more to read
+            }
+        }, "sendspin-pairing-gesture");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     /**
@@ -106,7 +139,13 @@ public final class SendspinClientApp {
         SendspinConnectionServer connectionServer = new SendspinConnectionServer(port, LISTEN_PATH, () -> {
             SendspinClient client =
                     new SendspinClient(null, identity, CipherSuite.CHACHA20_POLY1305, pairingStore);
-            client.setAdmissionGate(() -> admitted.compareAndSet(null, client));
+            client.setAdmissionGate(() -> {
+                boolean admittedNow = admitted.compareAndSet(null, client);
+                if (admittedNow) {
+                    startPairingGestureListener(client);
+                }
+                return admittedNow;
+            });
             return client.newListener();
         });
         connectionServer.start();

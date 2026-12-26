@@ -12,6 +12,8 @@ public final class PairingToken {
 
     /** Version {@code '0'}: a pairing PSK with the client identity ({@code client_key || pairing_psk}). */
     public static final char VERSION_PAIRING_PSK = '0';
+    /** Version {@code '1'}: a per-session dynamic pairing code in the {@code 'qr_code'} emission format. */
+    public static final char VERSION_DYNAMIC_QR_CODE = '1';
 
     private static final String ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 

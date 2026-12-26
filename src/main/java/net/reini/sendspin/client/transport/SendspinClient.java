@@ -8,7 +8,12 @@ import net.reini.sendspin.client.noise.HandshakeResult;
 import net.reini.sendspin.client.noise.Psk;
 import net.reini.sendspin.client.noise.ResponderHandshake;
 import net.reini.sendspin.client.noise.X25519;
+import net.reini.sendspin.client.pairing.Cpace;
+import net.reini.sendspin.client.pairing.PairingCode;
 import net.reini.sendspin.client.pairing.PairingStore;
+import net.reini.sendspin.client.pairing.PairingToken;
+import net.reini.sendspin.client.pairing.PairingWindow;
+import net.reini.sendspin.client.pairing.PairingWrap;
 import net.reini.sendspin.client.protocol.BinaryType;
 import net.reini.sendspin.client.protocol.PlayerState;
 import net.reini.sendspin.client.time.ClockTimeFilter;
@@ -19,6 +24,7 @@ import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -48,14 +54,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * on {@code server/pair-finalize} for use (category {@code 'lt'}) in future handshakes.
  *
  * <p>Known limitations: only the {@code pcm} codec is advertised/decoded (the only codec every server
- * MUST support at 16-bit); code-based (PAKE) pairing flows, artwork/visualizer/controller/metadata/
- * source roles, and the in-band re-handshake that promotes a pairing-PSK connection to the new
- * long-term PSK without reconnecting are not implemented.
+ * MUST support at 16-bit); artwork/visualizer/controller/metadata/source roles, and the in-band
+ * re-handshake that promotes a pairing-PSK or code-based pairing connection to the new long-term
+ * PSK without reconnecting, are not implemented.
  */
 public final class SendspinClient implements AutoCloseable {
 
     private static final int NOISE_VERSION = 1;
     private static final String CLIENT_NAME = "sendspin-java";
+    private static final byte[] SERVER_AD = "server".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CLIENT_AD = "client".getBytes(StandardCharsets.US_ASCII);
 
     private final URI uri;
     private final ClientIdentity identity;
@@ -84,6 +92,9 @@ public final class SendspinClient implements AutoCloseable {
     private volatile byte[] pendingLongTermPsk;
     private volatile java.util.function.BooleanSupplier admissionGate;
     private volatile boolean activateHandled;
+    private final PairingWindow pairingWindow = new PairingWindow();
+    private volatile PendingPairing pendingPairing;
+    private volatile CodeAttempt codeAttempt;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -126,6 +137,19 @@ public final class SendspinClient implements AutoCloseable {
      */
     public void setAdmissionGate(java.util.function.BooleanSupplier admissionGate) {
         this.admissionGate = admissionGate;
+    }
+
+    /**
+     * Opens this client's {@link PairingWindow}, admitting a code-based ({@code static_pairing_code}
+     * / {@code dynamic_pairing_code}) attempt that arrived while the window was closed. MUST be
+     * called only in response to a deliberate operator gesture, per the pairing spec.
+     */
+    public void openPairingWindow() {
+        pairingWindow.open();
+        PendingPairing pending = pendingPairing;
+        if (pending != null) {
+            beginCodeAttempt(pending.method(), pending.format(), pending.pairingIndex());
+        }
     }
 
     /**
@@ -278,10 +302,15 @@ public final class SendspinClient implements AutoCloseable {
             case "stream/end" -> audioPlayer.clear();
             case "server/command" -> handleServerCommand(payload);
             case "group/update" -> { /* no-op: not needed for basic playback */ }
+            case "server/pair-init" -> handleServerPairInit(payload);
+            case "server/pair-auth" -> handleServerPairAuth(payload);
+            case "server/pair-confirm" -> handleServerPairConfirm(payload);
             case "server/pair-finalize" -> handlePairFinalize();
             case "pair/abort" -> {
                 System.err.println("pair/abort: " + payload.get("reason"));
                 pendingLongTermPsk = null;
+                pendingPairing = null;
+                codeAttempt = null;
             }
             case "server/unpair" -> {
                 if (pairingStore != null && serverId != null) {
@@ -311,6 +340,13 @@ public final class SendspinClient implements AutoCloseable {
         payload.put("player@v1_support", support);
         Map<String, Object> pairMethods = new LinkedHashMap<>();
         pairMethods.put("pairing_psk", Map.of());
+        if (pairingStore != null) {
+            pairMethods.put("static_pairing_code", Map.of());
+            Map<String, Object> dynamic = new LinkedHashMap<>();
+            dynamic.put("out_channels", List.of("display"));
+            dynamic.put("formats", List.of("digits"));
+            pairMethods.put("dynamic_pairing_code", dynamic);
+        }
         payload.put("supported_pair_methods", pairMethods);
         payload.put("unpaired_access", Map.of("enabled", true));
         sendEncryptedJson("client/hello", payload);
@@ -342,19 +378,167 @@ public final class SendspinClient implements AutoCloseable {
         @SuppressWarnings("unchecked")
         Map<String, Object> pairing = (Map<String, Object>) payload.get("pairing");
         String method = pairing == null ? null : String.valueOf(pairing.get("method"));
-        if (pairingStore == null || !"pairing_psk".equals(method) || handshake == null
-                || !"pr".equals(handshake.pskCategory())) {
-            sendEncryptedJson("pair/abort",
-                    Map.of("pairing_index", pairingIndex, "reason", "method_not_supported"));
+        String format = pairing == null ? null : String.valueOf(pairing.get("format"));
+        if ("pairing_psk".equals(method)) {
+            if (pairingStore == null || handshake == null || !"pr".equals(handshake.pskCategory())) {
+                sendEncryptedJson("pair/abort",
+                        Map.of("pairing_index", pairingIndex, "reason", "method_not_supported"));
+                return;
+            }
+            // Pairing PSK flow: client/pair-init immediately followed by client/pair-finalize, without
+            // waiting for a server response (no PAKE round is used by this method).
+            sendEncryptedJson("client/pair-init", Map.of("pairing_index", pairingIndex));
+            pendingLongTermPsk = new byte[32];
+            new SecureRandom().nextBytes(pendingLongTermPsk);
+            String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(pendingLongTermPsk);
+            sendEncryptedJson("client/pair-finalize", Map.of("long_term_psk", encoded));
             return;
         }
-        // Pairing PSK flow: client/pair-init immediately followed by client/pair-finalize, without
-        // waiting for a server response (no PAKE round is used by this method).
-        sendEncryptedJson("client/pair-init", Map.of("pairing_index", pairingIndex));
+        if (("static_pairing_code".equals(method) || "dynamic_pairing_code".equals(method))
+                && pairingStore != null && handshake != null && "sn".equals(handshake.pskCategory())) {
+            pendingPairing = new PendingPairing(method, format, pairingIndex);
+            if (!pairingWindow.isOpen()) {
+                sendEncryptedJson("client/pair-pending", Map.of("pairing_index", pairingIndex));
+                return;
+            }
+            beginCodeAttempt(method, format, pairingIndex);
+            return;
+        }
+        sendEncryptedJson("pair/abort", Map.of("pairing_index", pairingIndex, "reason", "method_not_supported"));
+    }
+
+    private void beginCodeAttempt(String method, String format, int pairingIndexAtActivate) {
+        pendingPairing = null;
+        CodeAttempt attempt = new CodeAttempt(method, format, pairingIndexAtActivate);
+        codeAttempt = attempt;
+        Map<String, Object> initPayload = new LinkedHashMap<>();
+        initPayload.put("pairing_index", pairingIndexAtActivate);
+        if ("dynamic_pairing_code".equals(method)) {
+            attempt.nonceB = Cpace.sampleScalar();
+            attempt.commitB = PairingCode.commit(attempt.nonceB);
+            initPayload.put("commit_B", b64(attempt.commitB));
+        }
+        sendEncryptedJson("client/pair-init", initPayload);
+    }
+
+    private void handleServerPairInit(Map<String, Object> payload) {
+        CodeAttempt attempt = codeAttempt;
+        if (attempt == null || !"dynamic_pairing_code".equals(attempt.method)) {
+            return; // sequence violation on a superseded/absent attempt: silently discarded.
+        }
+        if (!pairingWindow.admitDynamicRound()) {
+            sendEncryptedJson("pair/abort",
+                    Map.of("pairing_index", attempt.pairingIndex, "reason", "pairing_code_mismatch"));
+            codeAttempt = null;
+            return;
+        }
+        if (attempt.round == 1) {
+            Object nonceAField = payload.get("nonce_A");
+            if (nonceAField == null) {
+                close(); // protocol error: first round MUST carry nonce_A.
+                return;
+            }
+            attempt.nonceA = b64decode(String.valueOf(nonceAField));
+            byte[] h = handshakeResult.handshakeHash();
+            attempt.prs = "digits".equals(attempt.format)
+                    ? PairingCode.digitsCode(h, attempt.nonceA, attempt.nonceB)
+                    : PairingCode.qrCode(h, attempt.nonceA, attempt.nonceB);
+            emitPairingCode(attempt.format, attempt.prs);
+        }
+        // Nothing further to send here; the client awaits server/pair-auth once the operator enters
+        // the emitted code.
+    }
+
+    private void emitPairingCode(String format, byte[] code) {
+        if ("qr_code".equals(format)) {
+            System.out.println("Pairing code (scan/enter): "
+                    + PairingToken.encode(PairingToken.VERSION_DYNAMIC_QR_CODE, code));
+        } else {
+            String digits = new String(code, StandardCharsets.US_ASCII);
+            System.out.println("Pairing code: " + digits.substring(0, 3) + "-" + digits.substring(3));
+        }
+    }
+
+    private void handleServerPairAuth(Map<String, Object> payload) {
+        CodeAttempt attempt = codeAttempt;
+        if (attempt == null) {
+            return;
+        }
+        if ("static_pairing_code".equals(attempt.method)) {
+            if (!pairingWindow.admitStaticAttempt()) {
+                sendEncryptedJson("pair/abort",
+                        Map.of("pairing_index", attempt.pairingIndex, "reason", "pairing_code_mismatch"));
+                codeAttempt = null;
+                return;
+            }
+            attempt.prs = PairingCode.staticCodePrs(pairingStore.staticPairingCode());
+        }
+        byte[] ya = b64decode(String.valueOf(payload.get("pake_msg_1")));
+        byte[] sid = buildSid(attempt.pairingIndex, attempt.round);
+        byte[] generator = Cpace.calculateGenerator(attempt.prs, new byte[0], sid);
+        byte[] scalarB = Cpace.sampleScalar();
+        byte[] yb = Cpace.scalarMultVfy(scalarB, generator);
+        byte[] k = Cpace.scalarMultVfy(scalarB, ya);
+        if (k == null) {
+            close(); // protocol error: the server's share decodes to a low-order point.
+            return;
+        }
+        attempt.sid = sid;
+        attempt.ya = ya;
+        attempt.yb = yb;
+        attempt.isk = Cpace.isk(sid, k, ya, SERVER_AD, yb, CLIENT_AD);
+        attempt.macKey = Cpace.macKey(sid, attempt.isk);
+        sendEncryptedJson("client/pair-auth", Map.of("pake_msg_2", b64(yb)));
+    }
+
+    private void handleServerPairConfirm(Map<String, Object> payload) {
+        CodeAttempt attempt = codeAttempt;
+        if (attempt == null) {
+            return;
+        }
+        byte[] serverKc = b64decode(String.valueOf(payload.get("server_kc")));
+        byte[] expectedTa = Cpace.confirmationTag(attempt.macKey, attempt.ya, SERVER_AD);
+        if (!MessageDigest.isEqual(serverKc, expectedTa)) {
+            if ("dynamic_pairing_code".equals(attempt.method)) {
+                attempt.round++;
+                sendEncryptedJson("client/pair-retry", Map.of());
+            } else {
+                sendEncryptedJson("pair/abort",
+                        Map.of("pairing_index", attempt.pairingIndex, "reason", "pairing_code_mismatch"));
+                codeAttempt = null;
+            }
+            return;
+        }
+        byte[] clientKc = Cpace.confirmationTag(attempt.macKey, attempt.yb, CLIENT_AD);
+        Map<String, Object> confirmPayload = new LinkedHashMap<>();
+        confirmPayload.put("client_kc", b64(clientKc));
+        if ("dynamic_pairing_code".equals(attempt.method)) {
+            byte[] kWrapNonce = PairingWrap.wrapKey(PairingWrap.NONCE_LABEL, attempt.sid, attempt.isk);
+            confirmPayload.put("wrapped_nonce_B", b64(PairingWrap.seal(suite, kWrapNonce, attempt.nonceB)));
+        }
+        sendEncryptedJson("client/pair-confirm", confirmPayload);
         pendingLongTermPsk = new byte[32];
         new SecureRandom().nextBytes(pendingLongTermPsk);
-        String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(pendingLongTermPsk);
-        sendEncryptedJson("client/pair-finalize", Map.of("long_term_psk", encoded));
+        byte[] kWrapPsk = PairingWrap.wrapKey(PairingWrap.PSK_LABEL, attempt.sid, attempt.isk);
+        sendEncryptedJson("client/pair-finalize",
+                Map.of("wrapped_psk", b64(PairingWrap.seal(suite, kWrapPsk, pendingLongTermPsk))));
+        codeAttempt = null;
+    }
+
+    private byte[] buildSid(int pairingIndexAtActivate, int round) {
+        byte[] prefix = "sendspin-pair-pake-v1".getBytes(StandardCharsets.US_ASCII);
+        byte[] h = handshakeResult.handshakeHash();
+        ByteBuffer buffer = ByteBuffer.allocate(prefix.length + h.length + 8);
+        buffer.put(prefix).put(h).putInt(pairingIndexAtActivate).putInt(round);
+        return buffer.array();
+    }
+
+    private static byte[] b64decode(String value) {
+        return Base64.getUrlDecoder().decode(value);
+    }
+
+    private static String b64(byte[] value) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(value);
     }
 
     private void handlePairFinalize() {
@@ -495,6 +679,33 @@ public final class SendspinClient implements AutoCloseable {
             if (webSocket != null) {
                 webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "client/goodbye");
             }
+        }
+    }
+
+    /** A code-based pairing attempt deferred until the operator opens the {@link PairingWindow}. */
+    private record PendingPairing(String method, String format, int pairingIndex) {
+    }
+
+    /** Mutable per-attempt CPace state for the static/dynamic pairing code flows. */
+    private static final class CodeAttempt {
+        final String method;
+        final String format;
+        final int pairingIndex;
+        int round = 1;
+        byte[] prs;
+        byte[] nonceA;
+        byte[] nonceB;
+        byte[] commitB;
+        byte[] ya;
+        byte[] yb;
+        byte[] sid;
+        byte[] isk;
+        byte[] macKey;
+
+        CodeAttempt(String method, String format, int pairingIndex) {
+            this.method = method;
+            this.format = format;
+            this.pairingIndex = pairingIndex;
         }
     }
 

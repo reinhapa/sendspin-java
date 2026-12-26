@@ -67,9 +67,23 @@ URI that bypasses mDNS discovery - is stored in `~/.config/sendspin/config.prope
 fixed server instead of relying on discovery or a command-line argument, set `server.uri` in that
 file, e.g. `server.uri=ws://my-server.local:8927/sendspin`.
 
-Code-based pairing methods (`static_pairing_code`, `dynamic_pairing_code`, which use a PAKE round)
-and the in-band re-handshake that promotes an existing connection to a newly paired long-term PSK
-without reconnecting are not implemented; reconnecting after pairing completes picks up the new
+The client also implements both **code-based** pairing methods, which authenticate over an
+unpaired (Sentinel-keyed) connection using **CPACE-X25519-SHA512** (a from-scratch, pure-Java PAKE
+implementation, `net.reini.sendspin.client.pairing.Cpace`):
+
+- **Static pairing code**: a fixed 8-digit code, generated once per device and printed on startup
+  alongside the pairing token. Appropriate for devices with no display/speaker out-channel.
+- **Dynamic pairing code**: a fresh 6-digit code derived per pairing attempt from a commit-and-reveal
+  binding to the Noise handshake, printed to the console once the server starts the attempt.
+
+Both are **gesture-gated**: a `static_pairing_code`/`dynamic_pairing_code` attempt is held back
+(`client/pair-pending`) until the operator opens a 5-minute **pairing window** by typing `pair` and
+pressing Enter at the console, standing in for a physical button press. Once the PAKE round's key
+confirmation (`server_kc`/`client_kc`) succeeds, the new long-term PSK is sealed (`wrapped_psk`) and
+revealed to the server, exactly as the pairing PSK flow's PSK is, and persisted the same way.
+
+The in-band re-handshake that promotes an existing connection to a newly paired long-term PSK
+without reconnecting is not implemented; reconnecting after pairing completes picks up the new
 long-term PSK on the next handshake.
 
 ## Scope and limitations
@@ -80,9 +94,9 @@ large) specification to keep the implementation tractable:
 
 - **Codec**: only `pcm` (16-bit, the format every Sendspin server MUST support) is advertised and
   decoded. `flac`/`opus` decoding is not implemented.
-- **Pairing**: the mandatory **pairing PSK** flow is implemented (see [Pairing](#pairing)); the
-  PAKE-based `static_pairing_code`/`dynamic_pairing_code` flows are not. Absent a pairing record for
-  a server, the client falls back to the well-known **Sentinel PSK** and advertises
+- **Pairing**: all three pairing methods - **pairing PSK**, **static pairing code**, and **dynamic
+  pairing code** - are implemented (see [Pairing](#pairing)). Absent a pairing record for a server,
+  the client falls back to the well-known **Sentinel PSK** and advertises
   `unpaired_access.enabled = true`, which lets servers that allow unpaired playback admit the
   connection without a prior pairing step.
 - **Discovery**: the client can discover servers via mDNS browsing for `_sendspin-server._tcp.local.`
@@ -110,8 +124,10 @@ the exact message flow implemented.
   `_sendspin-server._tcp.local.` service discovery (client-initiated) and an mDNS advertiser for
   `_sendspin._tcp.local.` (server-initiated).
 - `net.reini.sendspin.client.identity` — persistent client identity key pair.
-- `net.reini.sendspin.client.pairing` — pairing token encoding and `~/.config/sendspin/config.properties`
-  persistence (pairing PSK, pairing records, fixed server URI).
+- `net.reini.sendspin.client.pairing` — pairing token encoding, `~/.config/sendspin/config.properties`
+  persistence (pairing PSK, static pairing code, pairing records, fixed server URI), the
+  `CPACE-X25519-SHA512` PAKE implementation, pairing-code derivation/wrapping, and the gesture-gated
+  pairing window used by the `static_pairing_code`/`dynamic_pairing_code` flows.
 - `net.reini.sendspin.client.time` — the 2D Kalman clock-synchronization filter.
 - `net.reini.sendspin.client.audio` — scheduled PCM playback via `javax.sound.sampled`.
 - `net.reini.sendspin.client.protocol` — small protocol value types (binary message type

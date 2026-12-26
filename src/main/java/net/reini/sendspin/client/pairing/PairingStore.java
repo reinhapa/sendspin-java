@@ -45,12 +45,15 @@ public final class PairingStore {
     private final byte[] pairingPsk;
     private final List<Record> records;
     private volatile String serverUri;
+    private final String staticPairingCode;
 
-    private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri) {
+    private PairingStore(Path configFile, byte[] pairingPsk, List<Record> records, String serverUri,
+            String staticPairingCode) {
         this.configFile = configFile;
         this.pairingPsk = pairingPsk;
         this.records = records;
         this.serverUri = serverUri;
+        this.staticPairingCode = staticPairingCode;
     }
 
     public static PairingStore loadOrCreate(Path configFile) {
@@ -80,7 +83,12 @@ public final class PairingStore {
             }
         }
         String serverUri = properties.getProperty("server.uri");
-        PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri);
+        String staticPairingCode = properties.getProperty("static_pairing_code");
+        if (staticPairingCode == null) {
+            staticPairingCode = String.format("%08d", new SecureRandom().nextInt(100_000_000));
+            generated = true;
+        }
+        PairingStore store = new PairingStore(configFile, pairingPsk, records, serverUri, staticPairingCode);
         if (generated) {
             store.save();
         }
@@ -102,6 +110,14 @@ public final class PairingStore {
         System.arraycopy(clientStaticPublicKeyRaw, 0, payload, 0, 32);
         System.arraycopy(pairingPsk, 0, payload, 32, 32);
         return PairingToken.encode(PairingToken.VERSION_PAIRING_PSK, payload);
+    }
+
+    /**
+     * The client's fixed, factory-provisioned {@code static_pairing_code} (category {@code 'static_pairing_code'}):
+     * a CSPRNG-drawn 8-digit decimal value, generated once and persisted thereafter.
+     */
+    public String staticPairingCode() {
+        return staticPairingCode;
     }
 
     /** An explicitly configured fixed server URI, bypassing mDNS discovery. */
@@ -141,6 +157,7 @@ public final class PairingStore {
     private void save() {
         Properties properties = new Properties();
         properties.setProperty("pairing_psk", B64.encodeToString(pairingPsk));
+        properties.setProperty("static_pairing_code", staticPairingCode);
         if (serverUri != null && !serverUri.isBlank()) {
             properties.setProperty("server.uri", serverUri);
         }
