@@ -14,6 +14,7 @@ import net.reini.sendspin.client.pairing.PairingStore;
 import net.reini.sendspin.client.pairing.PairingToken;
 import net.reini.sendspin.client.pairing.PairingWindow;
 import net.reini.sendspin.client.pairing.PairingWrap;
+import net.reini.sendspin.client.protocol.ArtworkState;
 import net.reini.sendspin.client.protocol.BinaryType;
 import net.reini.sendspin.client.protocol.MetadataState;
 import net.reini.sendspin.client.protocol.PlayerState;
@@ -43,7 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A minimal, pure-JDK Sendspin {@code player@v1} client, also implementing the {@code metadata@v1}
- * role.
+ * and {@code artwork@v1} roles.
  *
  * <p>Connects to a server over a plain {@code ws://} WebSocket (via {@link java.net.http.HttpClient}),
  * performs the cleartext handshake followed by a Noise {@code KKpsk2} handshake (using the client's
@@ -57,12 +58,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * on {@code server/pair-finalize} for use (category {@code 'lt'}) in future handshakes.
  *
  * <p>Known limitations: only the {@code pcm} codec is advertised/decoded (the only codec every server
- * MUST support at 16-bit); artwork/visualizer/controller/source roles, and the in-band
- * re-handshake that promotes a pairing-PSK or code-based pairing connection to the new long-term
- * PSK without reconnecting, are not implemented. The {@code metadata@v1} role is implemented
- * (current/scheduled {@code server/state} metadata handling per the role's spec) but is not
- * tracked against {@code active_roles} removal, since this client does not negotiate
- * {@code active_roles} beyond {@code player@v1}.
+ * MUST support at 16-bit); visualizer/controller/source roles, and the in-band re-handshake that
+ * promotes a pairing-PSK or code-based pairing connection to the new long-term PSK without
+ * reconnecting, are not implemented. The {@code metadata@v1} and {@code artwork@v1} roles are
+ * implemented (current/scheduled {@code server/state} metadata handling and the artwork
+ * announce/part/cancel binary transfer, both per the roles' spec) but are not tracked against
+ * {@code active_roles} removal, since this client does not negotiate {@code active_roles} beyond
+ * {@code player@v1}. The artwork role only requests a single channel (album art); it does not
+ * display the received images, only logs their arrival.
  */
 public final class SendspinClient implements AutoCloseable {
 
@@ -79,6 +82,7 @@ public final class SendspinClient implements AutoCloseable {
     private final ClockTimeFilter timeFilter = new ClockTimeFilter();
     private final PlayerState playerState = new PlayerState();
     private final MetadataState metadataState = new MetadataState();
+    private final ArtworkState artworkState = new ArtworkState();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sendspin-scheduler");
         t.setDaemon(true);
@@ -257,9 +261,12 @@ public final class SendspinClient implements AutoCloseable {
             handleEncryptedJson(plaintext);
         } else if (msgType == BinaryType.PLAYER_AUDIO) {
             handlePlayerAudio(plaintext);
+        } else if (msgType >= BinaryType.ARTWORK_CHANNEL_BASE
+                && msgType < BinaryType.ARTWORK_CHANNEL_BASE + ArtworkState.MAX_CHANNELS) {
+            handleArtworkBinary(msgType - BinaryType.ARTWORK_CHANNEL_BASE, plaintext);
         }
-        // Other binary types (artwork, source, visualizer, application-specific) are ignored by this
-        // minimal player-only implementation, per the "ignore unknown/inactive binary types" rule.
+        // Other binary types (source, visualizer, application-specific) are ignored by this minimal
+        // implementation, per the "ignore unknown/inactive binary types" rule.
     }
 
     private void handleFragment(byte[] message) {
@@ -306,8 +313,8 @@ public final class SendspinClient implements AutoCloseable {
             case "server/activate" -> handleServerActivate(payload);
             case "server/time" -> handleServerTime(payload);
             case "stream/start" -> handleStreamStart(payload);
-            case "stream/clear" -> audioPlayer.clear();
-            case "stream/end" -> audioPlayer.clear();
+            case "stream/clear" -> handleStreamClear(payload);
+            case "stream/end" -> handleStreamEnd(payload);
             case "server/command" -> handleServerCommand(payload);
             case "server/state" -> handleServerState(payload);
             case "group/update" -> { /* no-op: not needed for basic playback */ }
@@ -337,7 +344,7 @@ public final class SendspinClient implements AutoCloseable {
     private void sendClientHello() {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("name", CLIENT_NAME);
-        payload.put("supported_roles", List.of("player@v1", "metadata@v1"));
+        payload.put("supported_roles", List.of("player@v1", "metadata@v1", "artwork@v1"));
         Map<String, Object> support = new LinkedHashMap<>();
         Map<String, Object> format = new LinkedHashMap<>();
         format.put("codec", "pcm");
@@ -600,19 +607,49 @@ public final class SendspinClient implements AutoCloseable {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("available", true);
         payload.put("player", playerState.toJson());
+        payload.put("artwork", artworkState.clientChannelsObject());
         sendEncryptedJson("client/state", payload);
     }
 
     private void handleStreamStart(Map<String, Object> payload) {
         @SuppressWarnings("unchecked")
         Map<String, Object> player = (Map<String, Object>) payload.get("player");
-        if (player == null) {
-            return;
+        if (player != null) {
+            int sampleRate = ((Number) player.get("sample_rate")).intValue();
+            int channels = ((Number) player.get("channels")).intValue();
+            int bitDepth = ((Number) player.get("bit_depth")).intValue();
+            audioPlayer.setFormat(sampleRate, channels, bitDepth);
         }
-        int sampleRate = ((Number) player.get("sample_rate")).intValue();
-        int channels = ((Number) player.get("channels")).intValue();
-        int bitDepth = ((Number) player.get("bit_depth")).intValue();
-        audioPlayer.setFormat(sampleRate, channels, bitDepth);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> artwork = (Map<String, Object>) payload.get("artwork");
+        if (artwork != null) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> artworkChannels =
+                    (List<Map<String, Object>>) artwork.getOrDefault("channels", List.of());
+            artworkState.applyStreamStart(artworkChannels);
+        }
+    }
+
+    private void handleStreamClear(Map<String, Object> payload) {
+        List<String> roles = rolesOf(payload);
+        if (roles == null || roles.contains("player")) {
+            audioPlayer.clear();
+        }
+    }
+
+    private void handleStreamEnd(Map<String, Object> payload) {
+        List<String> roles = rolesOf(payload);
+        if (roles == null || roles.contains("player")) {
+            audioPlayer.clear();
+        }
+        if (roles == null || roles.contains("artwork")) {
+            artworkState.clearAll();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> rolesOf(Map<String, Object> payload) {
+        return (List<String>) payload.get("roles");
     }
 
     private void handlePlayerAudio(byte[] message) {
@@ -664,6 +701,71 @@ public final class SendspinClient implements AutoCloseable {
     private void applyMetadata(Map<String, Object> metadata) {
         metadataState.apply(metadata);
         System.out.println("Now playing: " + metadataState);
+    }
+
+    private void handleArtworkBinary(int channel, byte[] message) {
+        if (message.length < 2) {
+            throw new IllegalStateException("artwork message shorter than 2 bytes");
+        }
+        int flags = message[1] & 0xFF;
+        boolean cancel = (flags & 0b01) != 0;
+        boolean announce = (flags & 0b10) != 0;
+        if (cancel && announce) {
+            throw new IllegalStateException("artwork message sets both cancel and announce bits");
+        }
+        if ((flags & ~0b11) != 0) {
+            throw new IllegalStateException("artwork message sets a reserved flag bit");
+        }
+        if (cancel) {
+            if (message.length != 2) {
+                throw new IllegalStateException("artwork cancel message longer than 2 bytes");
+            }
+            artworkState.onCancel(channel);
+            return;
+        }
+        if (announce) {
+            if (message.length != 14) {
+                throw new IllegalStateException("artwork announce message length is not 14 bytes");
+            }
+            ByteBuffer buffer = ByteBuffer.wrap(message, 2, 12).order(ByteOrder.BIG_ENDIAN);
+            long timestamp = buffer.getLong();
+            long totalSize = buffer.getInt() & 0xFFFFFFFFL;
+            artworkState.onAnnounce(channel, timestamp, totalSize);
+            if (totalSize == 0) {
+                scheduleArtworkApply(channel, timestamp);
+            }
+            return;
+        }
+        byte[] data = new byte[message.length - 2];
+        System.arraycopy(message, 2, data, 0, data.length);
+        ArtworkState.PendingImage completed = artworkState.onPart(channel, data);
+        if (completed != null) {
+            scheduleArtworkApply(channel, completed.timestamp());
+        }
+    }
+
+    private void scheduleArtworkApply(int channel, long timestamp) {
+        long nowClientUs = System.nanoTime() / 1000;
+        long nowServerUs = timeFilter.computeServerTime(nowClientUs);
+        if (timestamp <= nowServerUs) {
+            applyArtwork(channel, timestamp);
+            return;
+        }
+        long targetClientUs = timeFilter.computeClientTime(timestamp);
+        long delayUs = Math.max(0, targetClientUs - nowClientUs);
+        scheduler.schedule(() -> applyArtwork(channel, timestamp), delayUs, TimeUnit.MICROSECONDS);
+    }
+
+    private void applyArtwork(int channel, long timestamp) {
+        byte[] data = artworkState.applyPending(channel, timestamp);
+        if (data == null) {
+            return; // superseded by a newer announce/cancel since scheduling
+        }
+        if (data.length == 0) {
+            System.out.println("Artwork channel " + channel + " cleared");
+        } else {
+            System.out.println("Artwork channel " + channel + " updated (" + data.length + " bytes)");
+        }
     }
 
     private void handleServerCommand(Map<String, Object> payload) {
