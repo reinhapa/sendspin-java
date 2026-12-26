@@ -15,6 +15,7 @@ import net.reini.sendspin.client.pairing.PairingToken;
 import net.reini.sendspin.client.pairing.PairingWindow;
 import net.reini.sendspin.client.pairing.PairingWrap;
 import net.reini.sendspin.client.protocol.BinaryType;
+import net.reini.sendspin.client.protocol.MetadataState;
 import net.reini.sendspin.client.protocol.PlayerState;
 import net.reini.sendspin.client.time.ClockTimeFilter;
 import java.io.ByteArrayOutputStream;
@@ -36,11 +37,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A minimal, pure-JDK Sendspin {@code player@v1} client.
+ * A minimal, pure-JDK Sendspin {@code player@v1} client, also implementing the {@code metadata@v1}
+ * role.
  *
  * <p>Connects to a server over a plain {@code ws://} WebSocket (via {@link java.net.http.HttpClient}),
  * performs the cleartext handshake followed by a Noise {@code KKpsk2} handshake (using the client's
@@ -54,9 +57,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * on {@code server/pair-finalize} for use (category {@code 'lt'}) in future handshakes.
  *
  * <p>Known limitations: only the {@code pcm} codec is advertised/decoded (the only codec every server
- * MUST support at 16-bit); artwork/visualizer/controller/metadata/source roles, and the in-band
+ * MUST support at 16-bit); artwork/visualizer/controller/source roles, and the in-band
  * re-handshake that promotes a pairing-PSK or code-based pairing connection to the new long-term
- * PSK without reconnecting, are not implemented.
+ * PSK without reconnecting, are not implemented. The {@code metadata@v1} role is implemented
+ * (current/scheduled {@code server/state} metadata handling per the role's spec) but is not
+ * tracked against {@code active_roles} removal, since this client does not negotiate
+ * {@code active_roles} beyond {@code player@v1}.
  */
 public final class SendspinClient implements AutoCloseable {
 
@@ -72,6 +78,7 @@ public final class SendspinClient implements AutoCloseable {
     private final AudioPlayer audioPlayer = new AudioPlayer();
     private final ClockTimeFilter timeFilter = new ClockTimeFilter();
     private final PlayerState playerState = new PlayerState();
+    private final MetadataState metadataState = new MetadataState();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sendspin-scheduler");
         t.setDaemon(true);
@@ -95,6 +102,7 @@ public final class SendspinClient implements AutoCloseable {
     private final PairingWindow pairingWindow = new PairingWindow();
     private volatile PendingPairing pendingPairing;
     private volatile CodeAttempt codeAttempt;
+    private volatile ScheduledFuture<?> pendingMetadataTask;
 
     private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
@@ -301,6 +309,7 @@ public final class SendspinClient implements AutoCloseable {
             case "stream/clear" -> audioPlayer.clear();
             case "stream/end" -> audioPlayer.clear();
             case "server/command" -> handleServerCommand(payload);
+            case "server/state" -> handleServerState(payload);
             case "group/update" -> { /* no-op: not needed for basic playback */ }
             case "server/pair-init" -> handleServerPairInit(payload);
             case "server/pair-auth" -> handleServerPairAuth(payload);
@@ -328,7 +337,7 @@ public final class SendspinClient implements AutoCloseable {
     private void sendClientHello() {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("name", CLIENT_NAME);
-        payload.put("supported_roles", List.of("player@v1"));
+        payload.put("supported_roles", List.of("player@v1", "metadata@v1"));
         Map<String, Object> support = new LinkedHashMap<>();
         Map<String, Object> format = new LinkedHashMap<>();
         format.put("codec", "pcm");
@@ -624,6 +633,39 @@ public final class SendspinClient implements AutoCloseable {
         audioPlayer.enqueue(playAtNanoTime, pcm);
     }
 
+    private void handleServerState(Map<String, Object> payload) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> metadata = (Map<String, Object>) payload.get("metadata");
+        if (metadata != null) {
+            handleMetadata(metadata);
+        }
+        // Other server/state role objects (color, controller, application-specific) are not
+        // implemented by this minimal client and are ignored, per the "ignore inactive-role
+        // objects" rule.
+    }
+
+    private void handleMetadata(Map<String, Object> metadata) {
+        if (pendingMetadataTask != null) {
+            pendingMetadataTask.cancel(false);
+            pendingMetadataTask = null;
+        }
+        long timestamp = ((Number) metadata.get("timestamp")).longValue();
+        long nowClientUs = System.nanoTime() / 1000;
+        long nowServerUs = timeFilter.computeServerTime(nowClientUs);
+        if (timestamp <= nowServerUs) {
+            applyMetadata(metadata);
+            return;
+        }
+        long targetClientUs = timeFilter.computeClientTime(timestamp);
+        long delayUs = Math.max(0, targetClientUs - nowClientUs);
+        pendingMetadataTask = scheduler.schedule(() -> applyMetadata(metadata), delayUs, TimeUnit.MICROSECONDS);
+    }
+
+    private void applyMetadata(Map<String, Object> metadata) {
+        metadataState.apply(metadata);
+        System.out.println("Now playing: " + metadataState);
+    }
+
     private void handleServerCommand(Map<String, Object> payload) {
         @SuppressWarnings("unchecked")
         Map<String, Object> player = (Map<String, Object>) payload.get("player");
@@ -674,6 +716,9 @@ public final class SendspinClient implements AutoCloseable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            if (pendingMetadataTask != null) {
+                pendingMetadataTask.cancel(false);
+            }
             scheduler.shutdownNow();
             audioPlayer.close();
             if (webSocket != null) {

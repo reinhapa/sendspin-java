@@ -106,9 +106,10 @@ large) specification to keep the implementation tractable:
   see [Server-initiated connections](#server-initiated-connections)), but the full multi-server
   admission/arbitration rules (activities-based ranking, last-playback server, displacement) are
   simplified to "first connection wins, later ones rejected".
-- **Roles**: only `player@v1` is implemented (volume, mute, output delay, synchronized PCM playback).
-  `source@v1`, `controller@v1`, `metadata@v1`, `artwork@v1`, `visualizer@v1`, `color@v1` and
-  multichannel speaker groups are not implemented.
+- **Roles**: `player@v1` (volume, mute, output delay, synchronized PCM playback) and `metadata@v1`
+  (track title/artist/album/year/progress, including scheduled updates) are implemented.
+  `source@v1`, `controller@v1`, `artwork@v1`, `visualizer@v1`, `color@v1` and multichannel speaker
+  groups are not implemented.
 - The in-band re-handshake that promotes a connection to a newly paired long-term PSK without
   reconnecting is not handled; the new PSK takes effect on the next connection instead.
 
@@ -131,7 +132,7 @@ the exact message flow implemented.
 - `net.reini.sendspin.client.time` — the 2D Kalman clock-synchronization filter.
 - `net.reini.sendspin.client.audio` — scheduled PCM playback via `javax.sound.sampled`.
 - `net.reini.sendspin.client.protocol` — small protocol value types (binary message type
-  tags, player state).
+  tags, player state, metadata state).
 - `net.reini.sendspin.client.transport` — the `SendspinClient` orchestrating the WebSocket
   connection, handshake and message dispatch.
 - `net.reini.sendspin.client.transport.server` — a minimal pure-Java RFC 6455 WebSocket *server*
